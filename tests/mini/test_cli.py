@@ -90,6 +90,8 @@ def test_local_state_is_kept_apart_per_storage_profile(tmp_path: Path, monkeypat
     def sweep():
         return Experiment(name="split", main=lambda ctx: ctx.map(train, [1, 2]))
 
+    for var in ("MINI_STORE_BUCKET", "MINI_PUBLISH_REPO"):
+        monkeypatch.delenv(var, raising=False)  # a configured bucket would make the store an HFStore
     monkeypatch.setenv("MINI_PROFILE", "dev")
     assert experiments_root() == data_root() / "profiles" / "dev"
     store = project_store()

@@ -116,10 +116,11 @@ cuda = [
 # A role can override per-experiment with env= (merged key by key). Not a secret
 # channel: these values are recorded on every task record. Tokens go in secrets=.
 #
-# Off by default in the template: whether reproducible GPU runs are worth a shared
-# cache (a Modal Volume per Environment, `.mini/compile-cache/` locally) is a
-# per-project call. Uncomment to opt in.
-# env = { XLA_FLAGS = "--xla_cpu_enable_concurrency_optimized_scheduler=false", MINI_COMPILE_CACHE = "shared" }
+# The cache lives on a Modal Volume per Environment (`.mini/compile-cache/`
+# locally), and `mini gc` leaves it alone. To turn it off, set
+# MINI_COMPILE_CACHE = "off"; for reproducible GPU runs without it, use
+# DETERMINISTIC_XLA_FLAGS as XLA_FLAGS instead.
+env = { XLA_FLAGS = "--xla_cpu_enable_concurrency_optimized_scheduler=false", MINI_COMPILE_CACHE = "shared" }
 
 [tool.uv]
 # Dependency cooldown to mitigate risk of supply chain attacks.
