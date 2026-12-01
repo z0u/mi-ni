@@ -1,6 +1,6 @@
 [project]
 name = "mi-ni"
-version = "2.0"
+version = "5.0"
 description = "AI experiments"
 readme = "README.md"
 # The floor names a patch version on purpose: uv discards prerelease information from
