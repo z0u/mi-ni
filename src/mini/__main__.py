@@ -247,7 +247,8 @@ def _held_note(store: MemoStore) -> str:
     held = store.meta().get("held") or {}
     if not (n := sum(len(keys) for keys in held.values())):
         return ""
-    return f"{n} held until {', '.join(held)} compiles"
+    leads = ", ".join(held)
+    return f"{n} held until {leads} {'compiles' if len(held) == 1 else 'compile'}"
 
 
 def _numerics_moved(records: list[dict]) -> tuple[int, dict[str, tuple[tuple[str, ...], str]]]:
