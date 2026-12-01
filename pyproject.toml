@@ -85,6 +85,10 @@ cuda = [
 # with MINI_STORE_BUCKET. Unset → the store stays local (no network).
 # store-bucket = "your-namespace/your-bucket"
 
+# Tags that get no snapshot under v/<tag>/ on the site (scripts/deploy_site.py):
+# ones from before the current site build, which can't build any more.
+snapshot-skip-tags = ["v0.9.0", "v1.0.0"]
+
 # The public, versioned publish tier: a Hugging Face *dataset repo* that backs
 # `publish()` and report exports. Set this to keep the CAS bucket above private
 # (persisting an artifact never makes its bytes world-readable) while published

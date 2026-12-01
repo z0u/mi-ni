@@ -285,6 +285,20 @@ def test_each_tag_gets_a_snapshot_with_its_own_links(clone: Path, remote: Path, 
     assert not [path for path in site if path.startswith("v/not")], "a tag with a slash got a snapshot"
 
 
+def test_a_skipped_tag_gets_no_snapshot(clone: Path, remote: Path, tmp_path: Path):
+    """A tag named in `[tool.mini] snapshot-skip-tags` is neither built nor deployed; the others still are."""
+    tag(remote, tmp_path, "d2.1", "d2.1")
+    tag(remote, tmp_path, "v0.1", "old")
+    (clone / "pyproject.toml").write_text('[tool.mini]\nsnapshot-skip-tags = ["v0.1"]\n')
+    MEMOS.clear()
+    assert deploy_site.reconcile(clone, slug=SLUG, builder=build, api=FakeGitHub()) == 0
+
+    site = served(remote)
+    assert "v/d2.1/index.html" in site
+    assert not [path for path in site if path.startswith("v/v0.1")], "a skipped tag got a snapshot"
+    assert "old" not in built_by(MEMOS), "a skipped tag was built"
+
+
 def test_a_snapshot_is_built_once_and_kept(clone: Path, remote: Path, tmp_path: Path):
     """The second run copies the snapshot forward without building it; moving the tag builds it again; `--rebuild-snapshots` builds it regardless; deleting the tag drops it."""
     tag(remote, tmp_path, "d2.1", "d2.1")
