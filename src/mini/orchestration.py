@@ -188,18 +188,30 @@ class Ctx:
         return key, state, to_launch
 
     def _held_back(self, fn: Callable, calls: list[tuple], version: str | None, lead: LeadBy) -> set[str]:
-        """The keys a ``map(lead=...)`` holds back this tick: in each group of cells, every cell that would launch bar the first, while no cell of the group is warm (done, or showing progress). Records them in ``self.held`` under each group's lead."""
+        """The keys a ``map(lead=...)`` holds back this tick, recording them in ``self.held`` under each group's lead.
+
+        In each group of cells, while no cell has compiled the group's program under the current code (none is a current DONE, and none is RUNNING with progress), the cells that would launch wait for one: a RUNNING cell if there is one, else the first that would launch. A settled record from older code (a stale DONE, or the CANCELLED and FAILED cells an edit relaunches) says nothing about the current program, so it would launch, and counts as cold.
+        """
         group_of = (lambda *_: None) if lead is True else lead
-        groups: dict[Any, list[tuple[str, dict[str, Any]]]] = {}
+        groups: dict[Any, list[tuple[str, str | None]]] = {}
         for args in calls:
-            key = task_key_parts(fn, args, version)[0]
-            groups.setdefault(group_of(*args), []).append((key, self.store.record(key)))
+            key, parts = task_key_parts(fn, args, version)
+            rec = self.store.record(key)
+            current = (rec.get("code_fp"), rec.get("version")) == (parts["code_fp"], parts.get("version"))
+            state = RunState(rec["state"]) if rec.get("state") else None
+            if state == RunState.RUNNING:
+                status = "warm" if rec.get("progress_at") else "running"
+            elif state is None or (state in SETTLED and not current):
+                status = "cold"
+            else:
+                status = "warm" if state == RunState.DONE else "settled"  # a current FAILED stays terminal
+            groups.setdefault(group_of(*args), []).append((key, status))
         held: set[str] = set()
         for cells in groups.values():
-            if any(_warm(rec) for _, rec in cells):
+            if any(status == "warm" for _, status in cells):
                 continue
-            first = next((key for key, rec in cells if rec.get("state") == RunState.RUNNING), None)
-            cold = [key for key, rec in cells if not rec.get("state")]
+            first = next((key for key, status in cells if status == "running"), None)
+            cold = [key for key, status in cells if status == "cold"]
             if first is None:
                 if len(cold) < 2:
                     continue

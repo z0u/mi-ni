@@ -646,3 +646,28 @@ def test_a_grouped_lead_map_gives_each_group_a_lead(tmp_path: Path):
         task_key(train, ("ngpt", 1)): [task_key(train, ("ngpt", 2)), task_key(train, ("ngpt", 3))],
     }
     assert _drive(exp, app) == ["gpt@1", "gpt@2", "ngpt@1", "ngpt@2", "ngpt@3"]
+
+
+def test_a_lead_map_holds_cells_relaunched_after_an_edit(tmp_path: Path):
+    """Cells cancelled under older code relaunch after an edit, and their old settled records say nothing about the new program, so the map still holds all but a lead."""
+    gate = tmp_path / "gate"
+
+    def make(scale):
+        def train(x):
+            while not gate.exists():
+                time.sleep(0.01)
+            return x * scale
+
+        return train
+
+    old, new = make(1), make(2)
+    app = LocalApparatus("edited", data_dir=tmp_path / "edited")
+    tick(Experiment(name="edited", main=lambda ctx: ctx.map(old, [1, 2, 3])), app)
+    app.cancel(app.memo_store())
+
+    new.__code__ = new.__code__.replace(co_consts=(*new.__code__.co_consts, "edited"))  # other code, same key
+    exp = Experiment(name="edited", main=lambda ctx: ctx.map(new, [1, 2, 3], lead=True))
+    tick(exp, app)
+    held = app.memo_store().meta()["held"]
+    assert sum(len(keys) for keys in held.values()) == 2
+    gate.touch()
