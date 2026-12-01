@@ -1,0 +1,9 @@
+{
+  "about": "Queries with the place `./go find` should rank in its top five. Each case comes from a search that was tried or a recorded miss (scripts/find.py, --log-report); `path` may carry `:line`. tests/test_find_cases.py checks them against the repo.",
+  "cases": [
+    {"query": "why did we drop the determinism flags", "path": "eng/determinism.md"},
+    {"query": "nGPT residual bug scalar gate", "path": "docs/gpt-sweep/report.py"},
+    {"query": "dev storage pair profile", "path": "eng/environments.md"},
+    {"query": "why are bucket calls retried", "path": "eng/storage-backend.md"}
+  ]
+}

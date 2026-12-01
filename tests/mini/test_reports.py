@@ -18,10 +18,13 @@ from mini.reports import (
     insert_base,
     is_report,
     lightbox_chrome,
+    mark_verdicts,
     load_pins,
     mark_figures,
     relative_urls,
     report_figures,
+    report_glossary,
+    report_styles,
     reports,
     rewrite_links,
     save_pins,
@@ -350,14 +353,15 @@ _EXPORT_HTML = '<html><head><meta charset="utf-8" /></head><body><main class="li
 
 def test_set_banner_injects_nav():
     out = set_banner(_EXPORT_HTML, index_url="https://o.github.io/r/", source_url="https://github.com/o/r/x.py")
-    # Our bar is the first thing in <body>, so it paints above the report.
+    # Our bar is the first thing in <body>; `order` is what lifts it above the column.
     assert out.index("<body>") < out.index("<nav data-mini-banner") < out.index('<main class="lit">')
-    assert '<a href="https://o.github.io/r/" style=' in out and "&larr; Index" in out
-    assert '<a href="https://github.com/o/r/x.py" style=' in out and ">Source</a>" in out
-    # Absolute, not in-flow, so the chip floats above the page (and scrolls with it).
-    assert "position:absolute" in out[out.index("<nav data-mini-banner") :][:200]
-    # The content column is padded down so the report title isn't tucked under the chip.
-    assert "main.lit{padding-top:3rem}" in out and out.index("padding-top:3rem") < out.index("</head>")
+    assert '<a href="https://o.github.io/r/">' in out and "&larr; Index" in out
+    assert '<a href="https://github.com/o/r/x.py">' in out and ">Source</a>" in out
+    # Styled by a rule in the head, so the print rules below it can hide the chip: an
+    # attribute style would outrank them.
+    assert "style=" not in out[out.index("<nav data-mini-banner") :]
+    assert "[data-mini-banner]{order:-1" in out and out.index("order:-1") < out.index("</head>")
+    assert "@media print{[data-mini-banner],[data-mini-provenance]{display:none}}" in out
 
 
 def test_set_banner_omits_missing_links():
@@ -370,7 +374,7 @@ def test_set_banner_omits_missing_links():
 
 def test_set_banner_links_the_pdf_after_the_source():
     out = set_banner(_EXPORT_HTML, source_url="https://github.com/o/r/x.py", pdf_url="report.pdf")
-    assert out.index(">Source</a>") < out.index('<a href="report.pdf" style=')
+    assert out.index(">Source</a>") < out.index('<a href="report.pdf">')
     assert ">PDF</a>" in out
 
 
@@ -454,9 +458,24 @@ def test_set_provenance_injects_a_folded_footer():
     assert "<strong>prep</strong>" in out and "<code>v1-3-gabc1234</code> (dirty)" in out
     assert "run 2026-07-12" in out
     assert "via shared/curves, shared/other" in out  # both refs fold into one experiment entry
-    assert "@media print{[data-mini-provenance]{display:none}}" in out  # hidden in print, like the banner
-    # Absolute like the nav, so it floats above the page.
-    assert "position:absolute" in out[out.index("<details data-mini-provenance") :][:200]
+    # Hidden in print, like the banner, and styled by the same rule block rather than an
+    # attribute style — which would outrank that print rule.
+    assert "@media print{[data-mini-banner],[data-mini-provenance]{display:none}}" in out
+    assert "style=" not in out[out.index("<details data-mini-provenance") :]
+    assert "[data-mini-provenance]{order:1" in out and out.index("order:1") < out.index("</head>")
+
+
+def test_chip_styles_are_inlined_once_for_both_chips():
+    """The export injects the provenance footer and the site build the nav, into the same page."""
+    out = set_provenance(_EXPORT_HTML, {"shared/curves": _PRODUCER})
+    out = set_banner(out, index_url="../index.html")
+    assert out.count("data-mini-chip-css") == 1
+
+
+def test_set_provenance_names_the_gpus():
+    out = set_provenance(_EXPORT_HTML, {"shared/curves": {**_PRODUCER, "gpus": ["NVIDIA A10G", "NVIDIA L4"]}})
+    assert "on NVIDIA A10G, NVIDIA L4" in out
+    assert " on " not in set_provenance(_EXPORT_HTML, {"shared/curves": _PRODUCER}).split("data-mini-provenance")[-1]
 
 
 def test_set_provenance_is_noop_without_attributable_producers():
@@ -566,3 +585,71 @@ def test_link_externalized_swaps_a_stamped_element_for_a_link(tmp_path, caplog):
     )  # an image sidecar is an image; no label → stem
     assert "spark.svg carries no aria-label" in caplog.text
     assert link_externalized("<p>plain</p>") == "<p>plain</p>"
+
+
+VERDICT_PAGE = (
+    '<h2 id="a">Does it hold? (H1)<a class="anchor-link" href="#a">&para;</a></h2>\n'
+    "<p>Evidence.</p>\n"
+    '<div class="admonition success">\n<p class="admonition-title">Pass</p>\n<p>Held.</p>\n</div>\n'
+    '<h2 id="b">And this? (H2)</h2>\n'
+    '<h3 id="b1">First half</h3>\n'
+    '<div class="admonition danger">\n<p class="admonition-title">Miss</p>\n<p>No.</p>\n</div>\n'
+    '<h3 id="b2">Second half</h3>\n'
+    '<div class="admonition warning">\n<p class="admonition-title">TODO</p>\n<p>Results to come.</p>\n</div>\n'
+    '<h2 id="c">Method</h2>\n'
+)
+
+
+def test_mark_verdicts_badges_the_nearest_heading_above_each_verdict():
+    out = mark_verdicts(VERDICT_PAGE)
+    # H1's words and its permalink anchor are one span, the badge after it.
+    assert (
+        '<h2 id="a"><span class="heading-words">Does it hold? (H1)<a class="anchor-link" href="#a">&para;</a></span> '
+        '<mark class="verdict pass">\u2713 Pass</mark></h2>'
+    ) in out
+    # The h3 nearest the Miss gets it, not the h2 above both.
+    assert (
+        '<h3 id="b1"><span class="heading-words">First half</span> <mark class="verdict miss">\u2717 Miss</mark></h3>'
+        in out
+    )
+    assert '<h2 id="b">And this? (H2)</h2>' in out
+    # A TODO placeholder is no verdict, and a section with none is left alone.
+    assert '<h3 id="b2">Second half</h3>' in out
+    assert '<h2 id="c">Method</h2>' in out
+    assert out.count("<mark") == 2
+
+
+def test_mark_verdicts_is_idempotent_and_the_last_verdict_under_a_heading_wins():
+    once = mark_verdicts(VERDICT_PAGE)
+    assert mark_verdicts(once) == once
+    two = (
+        '<h2 id="a">Q</h2>\n'
+        '<div class="admonition warning">\n<p class="admonition-title">Partial</p>\n<p>x</p>\n</div>\n'
+        '<div class="admonition success">\n<p class="admonition-title">Pass</p>\n<p>y</p>\n</div>\n'
+    )
+    assert (
+        '<h2 id="a"><span class="heading-words">Q</span> <mark class="verdict pass">\u2713 Pass</mark></h2>'
+        in mark_verdicts(two)
+    )
+
+
+def test_mark_verdicts_leaves_a_page_without_verdicts_untouched():
+    page = '<h2 id="a">Q</h2>\n<div class="admonition tip">\n<p class="admonition-title"></p>\n<p>tl;dr</p>\n</div>'
+    assert mark_verdicts(page) == page
+
+
+def test_report_styles_for_a_page_outside_any_project_come_from_the_working_project(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / "docs").mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    (project / "docs" / "report.css").write_text(".report {}")
+    (project / "docs" / "md-prose.css").write_text(".prose {}")
+    draft = tmp_path / "shared" / "draft.md"  # a draft in a shared folder, with no project of its own
+    draft.parent.mkdir()
+    draft.write_text("# Draft\n")
+    monkeypatch.chdir(project)
+    assert report_styles(draft) == ".report {}\n.prose {}"
+    assert report_glossary(draft) == project / "docs" / "glossary.md"
+    # A page inside a project keeps its own project's sheets, wherever it is rendered from.
+    monkeypatch.chdir(tmp_path)
+    assert report_styles(project / "docs" / "page.md") == ".report {}\n.prose {}"

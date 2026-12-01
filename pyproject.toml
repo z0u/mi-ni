@@ -14,10 +14,10 @@ readme = "README.md"
 requires-python = ">=3.14.1"
 dependencies = [
     "cloudpickle>=3.1.2",
-    "datasets>=3.0.0",  # Hugging Face Datasets
+    "datasets>=5.1",  # Hugging Face Datasets
     "equinox>=0.13",  # neural networks as JAX pytrees
     "ftfy>=6.3.1",  # text cleaning for NLP tasks
-    "huggingface-hub[hf-xet]>=1.19",
+    "huggingface-hub[hf-xet]>=2",
     "imageio-ffmpeg>=0.6.0",  # for video support in matplotlib
     "jax>=0.6",  # accelerated array computing and program transformation
     "jaxtyping>=0.2.38",
@@ -27,6 +27,7 @@ dependencies = [
     "modal[api-proxy-support]>=1.5.1",  # remote (cloud) GPU compute; the extra (new in 1.5.1) lets its gRPC tunnel via HTTPS_PROXY (cloud sandboxes)
     "numpy>=2.2.3",  # numerical computing (multi-dimensional arrays)
     "optax>=0.2.4",  # gradient transformations and optimizers for JAX
+    "pillow>=13",  # figure thumbnails in mini.reports; 13.0 clears 28 advisories in 12.x
     "pandas>=2.2.3",  # tabular data manipulation
     "pydantic>=2.13.4",  # data validation
     "pymdown-extensions>=10.21",
@@ -59,7 +60,12 @@ dev = [
     "ruff>=0.9.7",  # linter and formatter
     "scipy-stubs>=1.15.2.2",
     "segno>=1.6.1",  # QR code generation
-    "ty>=0.0.73",  # type checker; 0.0.73 is the first to keep a PEP 695 alias through a widening generic call
+    # Type checker. 0.0.84 fixes a use-after-free in incremental checking. Since
+    # 0.0.82, a `list[list[str]]` mosaic no longer matches matplotlib's recursive
+    # `HashableList` overloads, so the `plt.subplot_mosaic` calls in `docs/` cast
+    # their mosaic to `mini.vis.Mosaic`. The casts can go once ty resolves those
+    # overloads again.
+    "ty>=0.0.84",
     "vulture>=2.14",  # dead code detection
 ]
 local = [
@@ -96,21 +102,25 @@ cuda = [
 # parses XLA_FLAGS once when its backend comes up, so an in-process setting takes
 # effect for whichever task happened to run first and is ignored thereafter.
 #
-#   deterministic_ops       makes scatter deterministic, via the fast expander.
-#                           Without it, embedding-gradient scatter-adds accumulate
-#                           in whatever order the atomics land, so the same seed
-#                           and code give a different model every run. Measured on
-#                           an L4: three containers, three digests; with it, one.
-#                           Costs about 1.7x on a d64-L4 cell (eng/determinism.md).
-#   exclude_nondeterministic_ops  the broader guard, for ops the scatter expander
-#                           doesn't cover. Free at our sizes.
+#   MINI_COMPILE_CACHE      the namespace of the compilation cache every worker
+#                           shares (mini.compile_cache). Each program compiles once
+#                           per card model and every run loads it, so the
+#                           autotuner's picks are the same in every container and
+#                           runs reproduce without XLA's determinism flags, about
+#                           a sixth faster per step (eng/determinism.md).
+#   XLA_FLAGS               the CPU scheduler flag alone. The alternative to the
+#                           cache is XLA's determinism flags
+#                           (mini.compile_cache.DETERMINISTIC_XLA_FLAGS), which
+#                           reproduce without a cache but slow each step.
 #
 # A role can override per-experiment with env= (merged key by key). Not a secret
 # channel: these values are recorded on every task record. Tokens go in secrets=.
 #
-# Off by default in the template: reproducible-by-default costs throughput, and
-# whether that trade is worth it is a per-project call. Uncomment to opt in.
-# env = { XLA_FLAGS = "--xla_cpu_enable_concurrency_optimized_scheduler=false --xla_gpu_deterministic_ops=true --xla_gpu_exclude_nondeterministic_ops=true" }
+# The cache lives on a Modal Volume per Environment (`.mini/compile-cache/`
+# locally), and `mini gc` leaves it alone. To turn it off, set
+# MINI_COMPILE_CACHE = "off"; for reproducible GPU runs without it, use
+# DETERMINISTIC_XLA_FLAGS as XLA_FLAGS instead.
+env = { XLA_FLAGS = "--xla_cpu_enable_concurrency_optimized_scheduler=false", MINI_COMPILE_CACHE = "shared" }
 
 [tool.uv]
 # Dependency cooldown to mitigate risk of supply chain attacks.
@@ -212,20 +222,12 @@ exclude = [
     "*.egg-info/*"
 ]
 ignore_decorators = [
-    "@functools.lru_cache",
-    "@property",
-    "@classmethod",
-    "@staticmethod",
     "@model_validator",
     "@pytest.fixture"
 ]
 ignore_names = [
-    "visit_*",
-    "do_*",
-    "test_*",
+    "do_*",  # http.server dispatches do_GET, do_HEAD by method name
     "pytestmark",
-    "setUp",
-    "tearDown",
     "__getattr__",  # PEP 562 module hook: the interpreter calls it, no caller to find
     "__dir__"  # ditto
 ]

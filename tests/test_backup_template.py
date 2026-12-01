@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 import yaml
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -193,7 +193,7 @@ def test_actions_enabled_asks_the_api_with_the_token_and_fails_closed(backup, mo
 def repo_not_found():
     """huggingface_hub's HTTP errors carry the response they came from (`EntryNotFoundError` is a plain exception)."""
     return RepositoryNotFoundError(
-        "no such dataset", response=httpx.Response(404, request=httpx.Request("GET", "https://hub.test"))
+        "no such dataset", response=httpx2.Response(404, request=httpx2.Request("GET", "https://hub.test"))
     )
 
 
@@ -427,7 +427,7 @@ def test_bucket_batch_keeps_the_hubs_reason_for_a_refusal(backup, api, tmp_path)
     from huggingface_hub.errors import HfHubHTTPError
 
     body = '{"success":false,"failed":[{"path":"cas/aa/1","error":"Source repository not found"}]}'
-    response = httpx.Response(422, text=body, request=httpx.Request("POST", "https://hub.test/batch"))
+    response = httpx2.Response(422, text=body, request=httpx2.Request("POST", "https://hub.test/batch"))
 
     def refuse(bucket, **ops):
         raise HfHubHTTPError("422 Client Error for url: https://hub.test/batch", response=response)

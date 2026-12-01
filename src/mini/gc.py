@@ -8,9 +8,9 @@ Two sweeps, two scopes:
 Collectibility is judged against the store's own invariants, not age or size:
 
 - A **superseded record** (its key absent from the requested-keys manifest) is collectible once the manifest is trustworthy: the last tick ran the DAG to completion (``complete`` in the run meta) and nothing is still unsettled. A *current* record is never collectible — a DONE one is a future memo hit, and even a FAILED one is live state (deleting it would silently convert a terminal failure into a relaunch on the next wake).
-- A **stale attempt file** (a ``result-<gen>.pkl``/``error-<gen>.txt``/ ``result-<gen>.artifacts.json`` under a generation the record no longer owns) is unreachable: readers resolve through the record's current ``gen``, and a fenced zombie writer can't make anything read it again. The one exception is the legacy ``error.txt``, which ``MemoStore.error`` still falls back to when the current attempt left no traceback — that stays live until the current generation writes its own.
+- A **stale attempt file** (a ``result-<gen>.pkl``/``error-<gen>.txt``/ ``result-<gen>.artifacts.json``/``sysmetrics-<gen>.jsonl`` under a generation the record no longer owns) is unreachable: readers resolve through the record's current ``gen``, and a fenced zombie writer can't make anything read it again. The one exception is the legacy ``error.txt``, which ``MemoStore.error`` still falls back to when the current attempt left no traceback — that stays live until the current generation writes its own.
 - An **orphaned result dir** has no record at all. Records are claimed before the worker creates its dir, so this is debris, not a race — on Modal it is also the normal end state of a Dict record that expired out from under the Volume.
-- A **staged call** (``.control/memo/<key>.pkl``) is worker spawn input; it is dead once its task is off RUNNING (a relaunch rewrites it). Modal passes the call to ``spawn`` directly, so that backend stages nothing.
+- A **staged call** (``.control/memo/<key>.pkl``, with its ``<key>.gen`` marker and any launch spec) is worker spawn input; it is dead once its task is off RUNNING (a relaunch rewrites it). Modal passes the call to ``spawn`` directly, so that backend stages nothing.
 - An **unreferenced blob** in the CAS is one no record's result and no ref reaches, *and* older than the grace window. The window is what makes the sweep safe against writers the mark phase cannot see — a checkout that hasn't pushed its memo state, or a ``put`` that skipped an upload because the blob already existed moments before the sweep judged it garbage.
 """
 
@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from mini.memo import MemoStore
-from mini.runs import SETTLED, RunState, data_root
+from mini.runs import SETTLED, RunState, experiments_root
 from mini.store import BlobStat, Store, artifact_shas
 
 __all__ = [
@@ -45,7 +45,9 @@ __all__ = [
 
 # The worker-written files an attempt owns; anything else in a result dir is
 # unknown, and unknown is not garbage.
-_ATTEMPT_FILE = re.compile(r"result(-\w+)?\.pkl|result(-\w+)?\.artifacts\.json|error(-\w+)?\.txt")
+_ATTEMPT_FILE = re.compile(
+    r"result(-\w+)?\.pkl|result(-\w+)?\.artifacts\.json|error(-\w+)?\.txt|sysmetrics(-\w+)?\.jsonl"
+)
 
 # Keep unreferenced blobs younger than this by default (overridable via
 # ``--grace``). Two weeks is git's prune horizon, and comfortably longer than
@@ -119,6 +121,10 @@ class LocalGcIO(GcIO):
 
     def delete_call(self, key: str) -> None:
         self._store._call(key).unlink(missing_ok=True)
+        self._store._staged_marker(key).unlink(missing_ok=True)
+        from mini.local_apparatus import spec_path
+
+        spec_path(self._store, key).unlink(missing_ok=True)  # its launch spec, if it never left the queue
 
 
 class ModalGcIO(GcIO):
@@ -256,6 +262,7 @@ def _plan_attempt_files(
             store.result_path(key, gen).name,
             store.error_path(key, gen).name,
             store.artifacts_path(key, gen).name,
+            store.sysmetrics_path(key, gen).name,
         }
         if gen and store.error_path(key, gen).name not in files:
             live.add(store.error_path(key, None).name)  # error() falls back to the legacy name
@@ -372,7 +379,7 @@ def collect_store_roots(
 
     Pass *stores* to mark an explicit ``(name, memo_store)`` set (tests); otherwise experiments are enumerated under *root* and each is read on the backend stamped at launch.
     """
-    root = data_root() if root is None else root
+    root = experiments_root() if root is None else root
     if stores is None:
         stores = ((name, _memo_store_for(name, root)) for name in _experiment_names(root))
     shas: set[str] = set()

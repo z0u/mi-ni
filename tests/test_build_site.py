@@ -2,6 +2,8 @@
 
 import pytest
 import json
+import os
+from collections.abc import Iterable
 from pathlib import Path
 
 from mini.reports import github_slug
@@ -9,6 +11,19 @@ from mini.reports import github_slug
 from tests.conftest import load_script
 
 build_site = load_script("build_site")
+
+
+@pytest.fixture
+def render_markdown(tmp_path: Path):
+    """A Markdown page's body as the site renders it (:func:`build_site.markdown_page`), from its text."""
+
+    def render(text: str) -> str:
+        page = tmp_path / "page.md"
+        page.write_text(text)
+        html = build_site.markdown_page(page)
+        return html[html.index('<main class="lit">') + len('<main class="lit">') : html.rindex("</main>")].strip()
+
+    return render
 
 
 @pytest.mark.parametrize(
@@ -34,40 +49,50 @@ def test_strip_index(url, want):
         "Keeps_underscores",
     ],
 )
-def test_rendered_heading_ids_are_github_slugs(heading):
+def test_rendered_heading_ids_are_github_slugs(heading, render_markdown):
     """A `#fragment` is checked against GitHub's slugs, so the published page has to use them too.
 
     Python-Markdown's own slugify collapses a run of separators — it would render "Provenance & cost" as `provenance-cost` where GitHub and the check both say `provenance--cost`, and the link would resolve everywhere except the site it was written for.
     """
-    html = build_site.render_markdown(f"## {heading}\n")
+    html = render_markdown(f"## {heading}\n")
 
     assert f'id="{github_slug(heading)}"' in html
 
 
-def test_a_heading_inside_a_details_block_is_given_an_id():
+def test_a_heading_inside_a_details_block_is_given_an_id(render_markdown):
     """The index collapses its older sections, and a fragment into one has to land."""
-    html = build_site.render_markdown(
+    html = render_markdown(
         '<details markdown="1"><summary><h3>Iteration 0 (prep)</h3></summary>\n\nbody\n\n</details>\n'
     )
 
     assert 'id="iteration-0-prep"' in html
 
 
-def test_a_mermaid_fence_becomes_the_element_the_library_renders_into():
-    """Python-Markdown nests every fence in a `<code>`, which mermaid walks straight past."""
-    html, has_mermaid = build_site.promote_mermaid(
-        build_site.render_markdown('```mermaid\nflowchart LR\na(["suppress red"]) & b --> c\n```\n')
-    )
+def test_a_toc_marker_links_the_github_slugs(render_markdown):
+    """The site's ToC has to link the ids this renderer gives its headings, which are GitHub's."""
+    html = render_markdown("<!-- toc -->\n\n## D2.1: anchoring\n\n### Removing *red*\n")
 
-    assert has_mermaid
-    assert html == '<pre class="mermaid">flowchart LR\na([&quot;suppress red&quot;]) &amp; b --&gt; c\n</pre>'
+    toc = html[: html.index("</nav>")]
+    assert f'href="#{github_slug("D2.1: anchoring")}"' in toc
+    assert 'href="#removing-red"' in toc
 
 
-def test_an_ordinary_fence_is_left_as_code():
-    html, has_mermaid = build_site.promote_mermaid(build_site.render_markdown("```python\nx = 1\n```\n"))
+def test_a_mermaid_fence_becomes_the_element_the_library_renders_into(tmp_path: Path):
+    """Python-Markdown nests every fence in a `<code>`, which mermaid walks straight past; the page loads the library only when it has a diagram."""
+    page = tmp_path / "page.md"
+    page.write_text('# Plan\n\n```mermaid\nflowchart LR\na(["suppress red"]) & b --> c\n```\n')
+    html = build_site.markdown_page(page)
 
-    assert not has_mermaid
-    assert 'class="mermaid"' not in html
+    assert '<pre class="mermaid">flowchart LR\na([&quot;suppress red&quot;]) &amp; b --&gt; c</pre>' in html
+    assert "mermaid.esm.min.mjs" in html
+
+
+def test_an_ordinary_fence_is_left_as_code(tmp_path: Path):
+    page = tmp_path / "page.md"
+    page.write_text("# Code\n\n```python\nx = 1\n```\n")
+    html = build_site.markdown_page(page)
+
+    assert 'class="mermaid"' not in html and "mermaid.esm" not in html
 
 
 @pytest.fixture
@@ -110,11 +135,9 @@ def strips() -> dict[str, "build_site.FigureStrip"]:
     }
 
 
-def test_figures_marker_survives_markdown_and_expands_to_pinned_cdn_thumbnails(resolver, strips):
+def test_figures_marker_survives_markdown_and_expands_to_pinned_cdn_thumbnails(resolver, strips, render_markdown):
     """The marker rides inside a list item as a comment; expansion happens on the rendered HTML, after Python-Markdown (which would read a raw <div> indented in a list as code)."""
-    body = build_site.render_markdown(
-        "- [probe](./probe/report.py)\n\n    Lede.\n\n    <!-- mini:figures ./probe/report.py -->\n"
-    )
+    body = render_markdown("- [probe](./probe/report.py)\n\n    Lede.\n\n    <!-- mini:figures ./probe/report.py -->\n")
     assert "mini:figures" in body  # the comment came through rendering intact
 
     out, has_strip = build_site.expand_figure_strips(body, strips, resolver, from_dir="", externalizing=True)
@@ -406,8 +429,13 @@ def test_missing_bases_degrade_to_unresolved():
             "https://z0u.github.io/mi-ni/probe/report/report.pdf",
         ),
         (None, False, "report.pdf", "probe/report/report.pdf"),
+        (None, False, "https://hf.co/b/p/resolve/prints/k/probe.pdf", "https://hf.co/b/p/resolve/prints/k/probe.pdf"),
     ],
-    ids=["externalize: absolute into the site, off the figures' CDN base", "localize: beside the copied page"],
+    ids=[
+        "externalize: absolute into the site, off the figures' CDN base",
+        "localize: beside the copied page",
+        "on the shelf: as the shelf names it",
+    ],
 )
 def test_figure_strip_opens_with_the_pdf_the_build_printed(base_href, externalizing, pdf, expected):
     """The index links the same file the report's nav chip does."""
@@ -416,7 +444,7 @@ def test_figure_strip_opens_with_the_pdf_the_build_printed(base_href, externaliz
     strip = build_site.FigureStrip("probe/report", base_href, (ReportFigure("f", light="_assets/f.png"),), pdf=pdf)
     out = build_site._figure_strip_html(strip, from_dir="", externalizing=externalizing)
     assert out.startswith(f'<div class="fig-strip"><a class="fig-strip-pdf" href="{expected}"')
-    assert out.index("fig-strip-pdf") < out.index("<img")  # first, so it is never scrolled out of view
+    assert out.index("fig-strip-pdf") < out.index("<img")  # first, so it leads the strip
 
 
 def test_figure_strip_of_a_figureless_report_still_links_its_pdf():
@@ -433,7 +461,9 @@ def test_a_local_bundle_lists_every_rendition_the_page_declares(tmp_path: Path):
     (nb := tmp_path / "docs" / "ex-1" / "report.py").parent.mkdir(parents=True)
     nb.write_text("")
     (bundle := tmp_path / ".mini" / "exports" / "ex-1").mkdir(parents=True)
-    html = set_alternate("<html><head></head><body></body></html>", type=PDF_TYPE, href="report.pdf")
+    html = set_alternate(
+        '<html><head></head><body><main class="lit"></main></body></html>', type=PDF_TYPE, href="report.pdf"
+    )
     html = set_alternate(html, type=MD_TYPE, href="index.md")
     (bundle / "index.html").write_text(html)
     (bundle / "index.md").write_text("# Hi")
@@ -442,6 +472,22 @@ def test_a_local_bundle_lists_every_rendition_the_page_declares(tmp_path: Path):
     read = build_site._read_bundle(nb, store=None, pins={}, externalizing=False)
 
     assert read.renditions == (bundle / "index.md",)
+
+
+def test_a_local_bundle_from_before_lit_is_skipped_with_a_note(tmp_path: Path, monkeypatch):
+    """An export an earlier renderer wrote has no `main.lit`, so the print would wait out its timeout for nothing (and, being a whole notebook frontend, fetch a CDN's worth of files first): the build skips it and says how to refresh it."""
+    monkeypatch.setattr(build_site, "WORKSPACE_ROOT", tmp_path)
+    (tmp_path / "pyproject.toml").write_text("")
+    (nb := tmp_path / "docs" / "ex-1" / "report.py").parent.mkdir(parents=True)
+    nb.write_text("")
+    (bundle := tmp_path / ".mini" / "exports" / "ex-1").mkdir(parents=True)
+    (bundle / "index.html").write_text("<html><body><marimo-mode>notebook</marimo-mode></body></html>")
+
+    read = build_site._read_bundle(nb, store=None, pins={}, externalizing=False)
+
+    assert read.html is None
+    assert "predates mini.lit" in read.notes[0]
+    assert "./go preview docs/ex-1/report.py" in read.notes[0]
 
 
 class _Printer:
@@ -477,6 +523,56 @@ def test_the_pdf_memo_prints_a_page_once(tmp_path: Path):
     assert printer.calls == ["<p>v1</p>", "<p>v2</p>", "<p>v2</p>"]
 
 
+def test_the_pdf_memo_records_each_print_as_it_lands(tmp_path: Path):
+    """A build that stops partway keeps its prints: the manifest is written after each one, carrying the previous entries until `save` prunes them."""
+    printer = _Printer()
+    memo = build_site.PdfMemo(tmp_path, stamp="t", printer=printer)
+    memo.pdf("old", "<p>x</p>", serve_from=tmp_path)
+    memo.save()
+
+    memo = build_site.PdfMemo(tmp_path, stamp="t", printer=printer)
+    memo.pdf("new", "<p>y</p>", serve_from=tmp_path)  # no save(): the build stops here
+    assert json.loads((tmp_path / "pdfs.json").read_text()) == {
+        "old": memo.key("<p>x</p>"),
+        "new": memo.key("<p>y</p>"),
+    }
+
+    build_site.PdfMemo(tmp_path, stamp="t", printer=printer).pdf("new", "<p>y</p>", serve_from=tmp_path)
+    assert printer.calls == ["<p>x</p>", "<p>y</p>"], "the print from the interrupted build was not reused"
+
+
+def test_the_pdf_memo_borrows_a_pdf_a_fallback_memo_printed_from_the_same_page(tmp_path: Path):
+    """A preview reads production's memo behind its own: a report unchanged since main takes main's PDF; a changed page, or a changed print, is printed."""
+    main, preview = tmp_path / "main", tmp_path / "preview"
+    memo = build_site.PdfMemo(main, stamp="t", printer=_Printer())
+    memo.pdf("same", "<p>x</p>", serve_from=tmp_path)
+    memo.pdf("edited", "<p>y</p>", serve_from=tmp_path)
+    memo.save()
+
+    printer = _Printer()
+    memo = build_site.PdfMemo(preview, stamp="t", printer=printer, fallbacks=(main,))
+    borrowed = memo.pdf("same", "<p>x</p>", serve_from=tmp_path)
+    memo.pdf("edited", "<p>y2</p>", serve_from=tmp_path)
+    memo.save()
+    assert borrowed == preview / "same" / "report.pdf" and borrowed.read_bytes() == b"%PDF of <p>x</p>"
+    assert printer.calls == ["<p>y2</p>"]
+    assert json.loads((preview / "pdfs.json").read_text()) == {
+        "same": memo.key("<p>x</p>"),
+        "edited": memo.key("<p>y2</p>"),
+    }
+    assert (main / "pdfs.json").read_text() == (main / "pdfs.json").read_text(), "the fallback is never written"
+
+    other_tooling = build_site.PdfMemo(tmp_path / "later", stamp="t2", printer=printer, fallbacks=(main,))
+    other_tooling.pdf("same", "<p>x</p>", serve_from=tmp_path)
+    assert printer.calls == ["<p>y2</p>", "<p>x</p>"]
+
+
+def test_the_pdf_memo_opens_the_first_root_to_write_and_the_rest_to_borrow_from(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MINI_PDF_MEMO", os.pathsep.join([str(tmp_path / "mine"), str(tmp_path / "theirs")]))
+    memo = build_site.PdfMemo.open()
+    assert (memo.root, memo.fallbacks) == (tmp_path / "mine", (tmp_path / "theirs",))
+
+
 def test_the_pdf_memo_forgets_a_report_the_build_no_longer_has(tmp_path: Path):
     memo = build_site.PdfMemo(tmp_path, stamp="t", printer=_Printer())
     memo.pdf("old", "<p>x</p>", serve_from=tmp_path)
@@ -501,6 +597,71 @@ def test_the_pdf_memo_reads_a_missing_or_broken_manifest_as_empty(tmp_path: Path
     assert build_site.PdfMemo(tmp_path, stamp="t").previous == {}
 
 
+class _Bucket:
+    """A stand-in for the shelf's bucket API: remembers what was written, or refuses."""
+
+    def __init__(self, works: bool = True):
+        self.works = works
+        self.added: list[tuple[str, str]] = []
+
+    def batch_bucket_files(self, bucket: str, *, add: list[tuple[str, str]]) -> None:
+        if not self.works:
+            raise OSError("403")
+        self.added.extend(add)
+
+
+def _shelf(held: Iterable[str] = (), *, works: bool = True, can_write: bool = True):
+    return build_site.PrintShelf("o/prints", set(held), api=_Bucket(works), can_write=can_write)
+
+
+def test_a_shelved_print_is_linked_and_not_printed_again(tmp_path: Path):
+    """A print already on the shelf under the page's key is linked where it is: nothing printed, nothing copied beside the page."""
+    printer = _Printer()
+    memo = build_site.PdfMemo(tmp_path / "pdfs", stamp="t", printer=printer)
+    path = f"prints/{memo.key('<p>x</p>')}/m2-ex-1.pdf"
+    memo.shelf = _shelf({path})
+    href = memo.place("m2/ex-1", "<p>x</p>", serve_from=tmp_path, beside=tmp_path / "report.pdf")
+    assert href == f"https://huggingface.co/buckets/o/prints/resolve/{path}"
+    assert printer.calls == [] and not (tmp_path / "report.pdf").exists()
+    assert memo.current == {"m2/ex-1": memo.key("<p>x</p>")}
+
+
+def test_a_fresh_print_goes_on_the_shelf_and_not_beside_the_page(tmp_path: Path):
+    printer = _Printer()
+    memo = build_site.PdfMemo(tmp_path / "pdfs", stamp="t", printer=printer, shelf=_shelf())
+    href = memo.place("glossary.md", "<p>y</p>", serve_from=tmp_path, beside=tmp_path / "glossary.pdf")
+    path = f"prints/{memo.key('<p>y</p>')}/glossary.pdf"
+    assert href == f"https://huggingface.co/buckets/o/prints/resolve/{path}"
+    assert memo.shelf.api.added == [(str(tmp_path / "pdfs" / "glossary.md" / "report.pdf"), path)]
+    assert path in memo.shelf.held and not (tmp_path / "glossary.pdf").exists()
+
+    memo.place("glossary.md", "<p>y</p>", serve_from=tmp_path, beside=tmp_path / "glossary.pdf")
+    assert printer.calls == ["<p>y</p>"], "a print this build shelved was printed again"
+
+
+@pytest.mark.parametrize(
+    "shelf", [None, _shelf(can_write=False), _shelf(works=False)], ids=["none", "no-token", "refused"]
+)
+def test_without_a_shelf_to_take_it_the_pdf_goes_beside_the_page(tmp_path: Path, shelf):
+    """No shelf, a shelf with no write token, and a shelf that refuses the write all leave the PDF where it always was."""
+    memo = build_site.PdfMemo(tmp_path / "pdfs", stamp="t", printer=_Printer(), shelf=shelf)
+    href = memo.place("ex-1", "<p>x</p>", serve_from=tmp_path, beside=tmp_path / "report.pdf")
+    assert href == "report.pdf" and (tmp_path / "report.pdf").read_bytes() == b"%PDF of <p>x</p>"
+
+
+def test_no_shelf_is_opened_unless_one_is_named(monkeypatch):
+    monkeypatch.delenv("MINI_PRINTS_BUCKET", raising=False)
+    assert build_site.PrintShelf.open() is None
+
+
+@pytest.mark.parametrize(
+    ("key", "name"),
+    [("m2/ex-2.2.10", "m2-ex-2.2.10.pdf"), ("overview", "overview.pdf"), ("m2/design.md", "m2-design.pdf")],
+)
+def test_a_shelved_print_is_named_for_its_page(key, name):
+    assert build_site.shelf_name(key) == name
+
+
 def test_the_printable_page_names_its_figures_on_the_cdn_and_keeps_its_fragments_bare():
     """The PDF's figures come off the pinned bundle, since the print serves the page alone; its `#footnote` links stay in-document, which a `<base>` would break."""
     links = build_site.LinkResolver(
@@ -509,13 +670,98 @@ def test_the_printable_page_names_its_figures_on_the_cdn_and_keeps_its_fragments
         site_base="https://z0u.github.io/mi-ni/",
         source_base="https://github.com/z0u/mi-ni/blob/main/docs/",
     )
-    bundle = build_site._Bundle(
+    bundle = build_site.Bundle(
         '<html><head></head><body><img src="_assets/f.png"><a href="#fn1">1</a>'
         '<script>{"src":\\"_assets/g.png\\"}</script></body></html>',
         base_href="https://hf.co/d/r/resolve/abc/exports/probe/",
     )
-    out = build_site._printable(bundle, links, from_dir="probe", key="probe", report_css="p{}")
+    out = build_site.printable(bundle, links, from_dir="probe", key="probe", report_css="p{}")
     assert 'src="https://hf.co/d/r/resolve/abc/exports/probe/_assets/f.png"' in out
     assert '\\"https://hf.co/d/r/resolve/abc/exports/probe/_assets/g.png\\"' in out
     assert 'href="#fn1"' in out
     assert "<base" not in out and "p{}" in out
+
+
+def test_the_printable_page_links_to_production_from_a_preview():
+    """A preview's pages link each other inside the preview, but its PDFs link production: the same bytes on every branch, so a PR can reuse main's PDF of a report it did not touch."""
+    links = build_site.LinkResolver(
+        render_map={"probe/report.py": "probe/index.html", "other/report.py": "other/index.html"},
+        source_files=frozenset(),
+        site_base="https://z0u.github.io/mi-ni/pr-preview/pr-7/",
+        source_base="https://github.com/z0u/mi-ni/blob/main/docs/",
+        production_base="https://z0u.github.io/mi-ni/",
+    )
+    bundle = build_site.Bundle('<html><body><a href="../other/report.py">other</a></body></html>')
+    out = build_site.printable(bundle, links, from_dir="probe", key="probe", report_css="")
+    assert 'href="https://z0u.github.io/mi-ni/other/"' in out
+
+
+def test_the_site_prints_no_review_stamp(tmp_path: Path, monkeypatch):
+    """The site prints each report unmarked, so its memo key holds from one commit to the next; a print for review is `render_report.py`'s."""
+    monkeypatch.setattr(build_site, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(build_site, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(build_site, "SITE_DIR", tmp_path / "_site")
+    monkeypatch.setattr(build_site, "REPORT_CSS", tmp_path / "docs" / "report.css")
+    (tmp_path / "pyproject.toml").write_text("")
+    (nb := tmp_path / "docs" / "ex-1" / "report.py").parent.mkdir(parents=True)
+    nb.write_text("# title: Ex 1\n")
+    (bundle := tmp_path / ".mini" / "exports" / "ex-1").mkdir(parents=True)
+    (bundle / "index.html").write_text('<html><body><main class="lit"><p>one</p></main></body></html>')
+    links = build_site.LinkResolver(
+        render_map={"ex-1/report.py": "ex-1/index.html"},
+        source_files=frozenset(),
+        site_base="https://o.github.io/r/",
+        source_base="https://github.com/o/r/blob/main/",
+    )
+    printer = _Printer()
+    for _ in range(2):
+        memo = build_site.PdfMemo(tmp_path / "pdfs", stamp="t", printer=printer)
+        build_site.build_reports(links, None, False, memo=memo)
+
+    assert len(printer.calls) == 1 and "rv-note" not in printer.calls[0]
+    assert [f.name for f in (tmp_path / "_site" / "ex-1").glob("*.pdf")] == ["report.pdf"]
+
+
+def test_a_markdown_page_is_a_lit_page_with_its_pdf_beside_it(tmp_path: Path, monkeypatch):
+    """A Markdown page gets what a report gets on the site: the lit page shell, the nav chip, and a PDF through the shared memo, which keeps both kinds of entry."""
+    monkeypatch.setattr(build_site, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(build_site, "DOCS_DIR", docs := tmp_path / "docs")
+    monkeypatch.setattr(build_site, "SITE_DIR", site := tmp_path / "_site")
+    monkeypatch.setattr(build_site, "REPORT_CSS", docs / "report.css")
+    (tmp_path / "pyproject.toml").write_text("")
+    (docs / "m2").mkdir(parents=True)
+    (docs / "md-prose.css").write_text(".tags{color:gray}")
+    (docs / "index.md").write_text(
+        "# Index\n\n- [Design](./m2/design.md)\n\n    <!-- mini:figures ./m2/design.md -->\n"
+    )
+    (docs / "m2" / "design.md").write_text(
+        '# Design\n\n<details markdown="1"><summary>More</summary>\n\nFolded.\n\n</details>\n\n[Index](../index.md)\n'
+    )
+    links = build_site.LinkResolver(
+        render_map={"index.md": "index.html", "m2/design.md": "m2/design.html"},
+        source_files=frozenset(),
+        site_base="https://o.github.io/r/",
+        source_base="https://github.com/o/r/blob/main/",
+        production_base="https://o.github.io/r/",
+    )
+    printer = _Printer()
+    memo = build_site.PdfMemo(tmp_path / "pdfs", stamp="t", printer=printer)
+    memo.current["ex-1"] = "a report's entry"
+    site.mkdir()
+    build_site.convert_markdown(links, externalizing=True, memo=memo)
+    build_site.save_pdfs(memo)
+
+    design = (site / "m2" / "design.html").read_text()
+    assert '<main class="lit">' in design and ".tags{color:gray}" in design
+    assert '<a href="../">&larr; Index</a>' in design and '<a href="design.pdf">PDF</a>' in design
+    assert 'href="https://github.com/o/r/blob/main/docs/m2/design.md"' in design
+    assert 'href="../"' in design  # the author link to the index, as the site serves it
+    assert "&larr; Index" not in (site / "index.html").read_text()  # the index needs no way back to itself
+    assert (site / "m2" / "design.pdf").is_file() and (site / "index.pdf").is_file()
+    assert not (site / ".md-print").exists()
+
+    printed = next(html for html in printer.calls if "Folded." in html)
+    assert "<details open" in printed  # a fold cannot be opened on paper
+    assert 'href="https://o.github.io/r/"' in printed  # the PDF links production
+    assert not any("mini:figures" in html for html in printer.calls)
+    assert set(json.loads((site / "pdfs.json").read_text())) == {"ex-1", "index.md", "m2/design.md"}

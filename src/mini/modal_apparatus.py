@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager, nullcontext
 from functools import wraps
 from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterable, TypeVar, cast, override
+from typing import TYPE_CHECKING, Any, Callable, Iterable, TypeVar, cast, override, AsyncGenerator
 
 if TYPE_CHECKING:
     from mini.gc import GcIO
@@ -39,7 +39,7 @@ from mini.modal_volume import ModalVolume
 from mini.progress import ProgressMessage, progress_context
 from mini.progress_display import RichProgressDisplay
 from mini.requirements import project_packages, uv_freeze
-from mini.runs import data_root
+from mini.runs import experiments_root
 from mini.store import (
     PROFILE_ENV,
     PUBLISH_REPO_ENV,
@@ -137,6 +137,14 @@ def _app_page_url(app: modal.App) -> str | None:
     return running.app_page_url
 
 
+def skip_in_source(rel: Path) -> bool:
+    """Whether the worker mount leaves out *rel*, a path relative to a project package.
+
+    Modal's default keeps only `.py` files, which drops package data (`mini`'s stylesheets and mplstyles, `subline`'s theme), so code that reads one fails on a worker while passing locally. This keeps everything but bytecode and dot-files, which the default also leaves out and which an explicit `ignore` would otherwise let through. The source is mounted at container start rather than baked into a layer, so this changes no image build.
+    """
+    return rel.suffix == ".pyc" or any(part == "__pycache__" or part.startswith(".") for part in rel.parts)
+
+
 def make_image() -> modal.Image:
     """Helper to create a Modal image with experiment dependencies.
 
@@ -148,7 +156,7 @@ def make_image() -> modal.Image:
     return (
         modal.Image.debian_slim()
         .pip_install(*deps)
-        .add_local_python_source(*project_deps)
+        .add_local_python_source(*project_deps, ignore=skip_in_source)
     )  # fmt: skip
 
 
@@ -293,6 +301,16 @@ class ModalMemoStore(MemoStore):
                 continue
         return "(no logs)"
 
+    def sysmetrics(self, key: str) -> list[dict[str, Any]]:
+        from mini._sysmetrics import read_rows
+
+        try:
+            return read_rows(
+                self._read_volume_bytes(f"_memo/{key}/{self.sysmetrics_path(key, self._gen(key)).name}").decode()
+            )
+        except FileNotFoundError, modal.exception.NotFoundError:
+            return []
+
     def result_artifacts(self, key: str) -> list[str] | None:
         gen = self._gen(key)
         name = f"result-{gen}.artifacts.json" if gen else "result.artifacts.json"
@@ -392,6 +410,7 @@ def _modal_task_entry(
     import modal as _modal
 
     from mini._taskworker import execute_task
+    from mini.compile_cache import ModalBackend
     from mini.memo import MemoStore
     from mini.modal_apparatus import WORKER_STORE_CACHE, ModalRecordStore
     from mini.store import store_for
@@ -420,6 +439,7 @@ def _modal_task_entry(
         experiment=volume_name,
         watchdog_s=watchdog_s,
         watchdog_grace_s=watchdog_grace_s,
+        compile_backend=lambda: ModalBackend.from_names(modal_environment()),
     )
 
 
@@ -584,9 +604,9 @@ class ModalApparatus(Apparatus[ModalVolume]):
         With a bucket configured *and* a token available, that's the shared HF bucket the worker wrote to — so artifacts read back the same everywhere, no Volume needed. Otherwise it's a read-through over this experiment's Modal Volume, warm-caching into a local checkout (``.mini/store-cache/<app>``). The token gate mirrors ``_hf_store_secret``: with no token the worker writes to the Volume, so the client must read from there too (not an empty bucket).
         """
         if store_bucket() and _hf_token():
-            return store_for(data_root() / "store")
+            return store_for(experiments_root() / "store")
         assert self.app.name  # guaranteed by __init__ (a named App is required)
-        cache = LocalStore(data_root() / "store-cache" / self.app.name)
+        cache = LocalStore(experiments_root() / "store-cache" / self.app.name)
         return ModalVolumeStore(self.volume, cache)
 
     def _memo_worker(self, fn: Callable) -> modal.Function:
@@ -660,7 +680,7 @@ class ModalApparatus(Apparatus[ModalVolume]):
                 modal.FunctionCall.from_id(fc_id).cancel()
 
     @override
-    def _is_task_alive(self, rec: dict[str, Any]) -> bool:
+    def _is_task_alive(self, rec: dict[str, Any], store: MemoStore) -> bool:
         """Probe the task's ``FunctionCall`` for liveness (for ``reap_dead``).
 
         ``get(timeout=0)`` polls without waiting. The key invariant: the worker never lets a task exception escape — it writes the record (FAILED) and returns normally (``mini._taskworker.execute_task``). So a *settled* failure raised out of ``get`` means the call died at the infra level and will never settle its record (#20):
@@ -790,7 +810,7 @@ class ModalApparatus(Apparatus[ModalVolume]):
 async def _startup_watchdog(
     display: RichProgressDisplay,
     timeout_seconds: float,
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     """Raise if no remote container checks in within *timeout_seconds*.
 
     Once the display receives any message (set via ``display._any_message``), the deadline is cancelled and the body runs without a time limit.

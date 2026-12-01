@@ -19,8 +19,19 @@ if command -v uv >/dev/null 2>&1; then
     fi
 fi
 
+# Share the render caches between a project's cloud threads. The session-start hook does this
+# through the session's env file (its step 3b), but some cloud sessions never run the hook, so
+# ./go sets it too. A value already set wins.
+if [[ "${CLAUDE_CODE_PROJECTS_SESSION:-}" == 1 && -d /mnt/project-files/ && -z "${MINI_CACHE_DIR:-}" ]]; then
+    export MINI_CACHE_DIR=/mnt/project-files/.mini-cache
+fi
+# And keep the usage log of `./go find` there, for the find-tuning routine (scripts/find.py).
+if [[ "${CLAUDE_CODE_PROJECTS_SESSION:-}" == 1 && -d /mnt/project-files/ && -z "${FIND_LOG_DIR:-}" ]]; then
+    export FIND_LOG_DIR=/mnt/project-files/find-log
+fi
+
 show_usage() {
-    echo "usage: $SELF [-h] {install,auth,check,deps,render,serve,preview,publish,site,todo,worktrees} ..."
+    echo "usage: $SELF [-h] {install,auth,check,deps,find,render,serve,preview,publish,site,todo,worktrees} ..."
 }
 
 show_help() {
@@ -37,30 +48,52 @@ show_help() {
 		  check   [--lint] [--format] [--typecheck] [--test] [--links] [--fix]:
 		                       run checks in parallel (default: all without --fix)
 		                       individual commands: format | lint | types | tests | links
-		                       advisory, and outside check: dead
+		                       outside check, run monthly by a routine: dead
 		  links   [...paths]:  relative doc links and #anchors that no longer resolve
 		                       (default: every .md we author)
-		  deps    [--audit] [--actions] [--updates]:
-		                       dependency review (default: all three) — advisories from
+		  deps    [--audit] [--actions] [--features] [--updates]:
+		                       dependency review (default: all four) — advisories from
 		                       uv audit and npm audit, Action pins against their newest
-		                       upstream tag, and upgrades available to packages we declare.
+		                       upstream tag, dev container features against the registry,
+		                       and upgrades available to packages we declare.
 		                       Read-only; the upgrade check is a --dry-run
-		  render  [...reports] [--pdf]:
-		                       weave each report (mini.lit: a .py with string prose between
-		                       cells) to .mini/lit/<key>/ — index.html and index.md, figures
-		                       beside them under _assets/ — for reading it as a document
+		  find    <words...> [-n N] [--kind K] [--in PATH] [--full] [--json]:
+		                       ranked keyword search (BM25) over report prose, design
+		                       docs, backlogs, eng/ and the index, one passage per
+		                       section; "where did we find out X?"
+		          <words...> --miss PATH[:LINE] [--note TEXT]:
+		                       record that those words missed an answer found at PATH
+		          --log-report [--since DATE]:
+		                       summarize the usage log and recorded misses
+		  render  <report> -o FILE [-o FILE ...] [--since REF|FILE]:
+		                       weave a report (mini.lit: a .py with string prose between
+		                       cells, or a Markdown page under docs/) to each FILE, in
+		                       the format its extension names:
+		                       .md, .html, or .pdf; figures go beside each under _assets/.
+		                       A PDF is the print to review on paper or e-ink (a few
+		                       seconds more): made from the report's export bundle as the
+		                       site makes it, it names the commit it was printed from,
+		                       and --since REF bars its margin beside every line changed
+		                       since REF (the round last reviewed; the baseline is
+		                       exported from a checkout of REF, reading the store);
+		                       --since FILE marks a Markdown draft against an earlier
+		                       copy instead, for a draft with no commit to name
 		  serve   <report> [--port N]:
-		                       serve one report with live reload while you edit it
+		                       serve one report or Markdown page with live reload while
+		                       you edit it
 		  preview [...reports] [--no-serve] [--force] [--port N]:
-		                       export stale reports, assemble the site with local assets
-		                       (never touches the network; each report printed to
-		                       _site/<key>/report.pdf for review on paper or e-ink,
-		                       unchanged ones reused from .mini/pdfs/), and serve it
+		                       export stale reports (or just the named ones), assemble
+		                       the site with local assets (never touches the network;
+		                       each report printed to _site/<key>/report.pdf and each
+		                       Markdown page to _site/<name>.pdf, unchanged ones reused
+		                       from .mini/pdfs/), and serve it. Naming only Markdown
+		                       pages exports nothing: the build renders them from source
 		  publish <reports|--all>:
 		                       export reports and sync their bundles to the publish tier
 		  site:                assemble the public site from *published* bundles into _site/
 		                       (for CI; read-only, never runs a report; prints each PDF,
-		                       reusing the previous deploy's via MINI_PDF_MEMO)
+		                       reusing the previous deploy's via MINI_PDF_MEMO, and
+		                       production's for a PR preview)
 		  strays  [...paths]:  variable docstrings in a report, which weave as prose
 		                       (default: docs/; also runs inside lint)
 		  todo    [...sets] [--tag T] [--status S] [--bundle B] [--priority] [--grep RE] [--full]
@@ -125,25 +158,18 @@ case "${1:-}" in
         fi
         ;;
     render)
-        # Named reports only: rendering runs the report's cells, so a bare `render` over
-        # every report would be compute nobody asked for. Flags pass through (--pdf).
         shift
-        paths=() flags=()
-        while [[ $# -gt 0 ]]; do
-            case "$1" in
-                -*) flags+=("$1") ;;
-                *) paths+=("$1") ;;
-            esac
-            shift
-        done
-        if [[ ${#paths[@]} -eq 0 ]]; then
-            echo "render what? name one or more reports, e.g." 1>&2
-            echo "  $0 render docs/pipeline/report.py" 1>&2
+        if [[ $# -eq 0 ]]; then
+            echo "render to where? name the report and one or more -o files, e.g." 1>&2
+            echo "  $0 render docs/pipeline/report.py -o /tmp/pipeline/report.md" 1>&2
+            echo "  $0 render docs/pipeline/report.py -o /tmp/pipeline.pdf --since HEAD~1" 1>&2
             exit 2
         fi
-        for path in "${paths[@]}"; do
-            ( set -x; uv run python -m mini.lit render "$path" "${flags[@]}" )
-        done
+        if [[ " $* " == *" --pdf "* ]]; then
+            echo "render: --pdf is gone — name the file instead, e.g. -o /tmp/report.pdf" 1>&2
+            exit 2
+        fi
+        ( set -x; uv run "$SCRIPT_DIR/render_report.py" "$@" )
         ;;
     serve)
         shift
@@ -158,12 +184,19 @@ case "${1:-}" in
                 --no-serve) serve=0 ;;
                 --force) stale= ;;
                 --port) port="${2:?--port needs a value}"; shift ;;
+                --since) echo "preview: --since moved to '$0 render <report> -o <name>.pdf --since REF', which prints for review" 1>&2; exit 2 ;;
                 -*) echo "preview: unknown flag '$1' (flags: --no-serve --force --port N)" 1>&2; exit 2 ;;
                 *) paths+=("$1") ;;
             esac
             shift
         done
-        ( set -x; uv run "$SCRIPT_DIR/export_reports.py" ${stale:+"$stale"} "${paths[@]}" )
+        # A Markdown page has no bundle to export: the site build renders every one from source.
+        # So a preview of Markdown pages alone exports nothing (no paths would export them all).
+        reports=()
+        for p in "${paths[@]}"; do [[ $p == *.md ]] || reports+=("$p"); done
+        if [[ ${#paths[@]} -eq 0 || ${#reports[@]} -gt 0 ]]; then
+            ( set -x; uv run "$SCRIPT_DIR/export_reports.py" ${stale:+"$stale"} "${reports[@]}" )
+        fi
         ( set -x; uv run "$SCRIPT_DIR/build_site.py" --localize )
         if [[ $serve -eq 1 ]]; then
             ( set -x; uv run "$SCRIPT_DIR/preview_server.py" "$PROJECT_ROOT/_site" "$port" )
@@ -182,6 +215,10 @@ case "${1:-}" in
     site)
         shift
         uv run "$SCRIPT_DIR/build_site.py" --externalize "$@"
+        ;;
+    find)
+        shift
+        uv run "$SCRIPT_DIR/find.py" "$@"
         ;;
     todo)
         shift

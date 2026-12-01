@@ -42,13 +42,14 @@ if not records:
     )
 
 best = min(runs, key=lambda d: d["val_loss"]) if runs else None
-
-rf"""
-{
+best_line = (
     f"**Best config:** `lr={best['lr']:g}` → val_loss **{best['val_loss']}** (swept {len(runs)} learning rates)."
     if best
     else "_The sweep has not finished — check `bin/mini status pipeline`._"
-}
+)
+
+rf"""
+{best_line}
 """
 
 glyph = {RunState.DONE: "✓", RunState.RUNNING: "▸", RunState.FAILED: "✗", RunState.CANCELLED: "⊘"}

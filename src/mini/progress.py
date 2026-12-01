@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import contextvars
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 from mini._debounce import BackgroundEmitter
 from mini._queues import QueueLike
-from mini.urns import matches_urn, parse_urn, to_urn
+from mini.urns import to_urn
 
 # ---------------------------------------------------------------------------
 # Progress message — unified format for all apparatus
@@ -37,20 +37,6 @@ class ProgressMessage:
         return to_urn(
             "mini", "run", self.run_id, "progress", self.job_id, str(self.step), str(self.total), self.message
         )
-
-    @classmethod
-    def matches(cls, message: str) -> bool:
-        return matches_urn(message, "mini:run:*:progress:*:*:*:*")
-
-    @classmethod
-    def from_urn(cls, message: str) -> ProgressMessage:
-        """Convert from a URN."""
-        parts = parse_urn(message)
-        match parts:
-            case ("mini", "run", run_id, "progress", job_id, step, total, msg):
-                return cls(run_id=run_id, job_id=job_id, step=int(step), total=int(total), message=msg)
-            case _:
-                raise ValueError(f"Invalid progress message format: {message}")
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +141,7 @@ def emit_progress(step: int, total: int, message: str = ""):
 
 
 @contextmanager
-def blocking_phase(label: str, timeout_s: float) -> Iterator[None]:
+def blocking_phase(label: str, timeout_s: float) -> Generator[None]:
     """Declare a span that legitimately makes no step progress.
 
     The worker's progress watchdog aborts a task whose ``(step, total)`` stops advancing, which is what turns a wedged worker into a fast retryable failure instead of a burnt role timeout. But some spans have no steps to report and are perfectly healthy: uploading a checkpoint after the last step, pulling a dataset before the first, a long eval between epochs. Name one, and the watchdog measures it against *timeout_s* instead of the tight step threshold::

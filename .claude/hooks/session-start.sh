@@ -72,7 +72,9 @@ fi
     # this just says what's plausibly wired up.
     on() { [[ -n "${!1:-}" ]] && printf on || printf OFF; }
     echo "Resources (env presence; ./go auth --check for live status):" \
-         "Modal $(on MODAL_TOKEN_ID) · HF $(on HF_TOKEN)"
+         "Modal $(on MODAL_TOKEN_ID) · HF $(on HF_TOKEN) · Pushover $(on PUSHOVER_TOKEN)"
+    [[ -n "${PUSHOVER_TOKEN:-}" ]] \
+        || echo "bin/notify won't work without Pushover configured. Tell the human."
     # Which storage pair this environment writes to. A web environment has no
     # mini.local.toml, so it names the pair by variable rather than by profile
     # (mi-ni skill, storage reference); the names aren't secret, so print them.
@@ -81,7 +83,9 @@ fi
     echo
     echo "Experiments (report.py dirs; annotated status in docs/index.md):"
     git ls-files 'docs/**/report.py' | sed 's#/report.py##; s#^docs/#  #' | paste -sd' '
-    echo "This is not an environment the human has direct access to, so if you are working on an experiment, *always* publish the report before pushing. Otherwise the human won't be able to see the rendered report and its figures, which hampers collaboration. When referring to figures in conversation you should share them with 'SendUserFile', or the 'Read' tool if you also want to see it too. The human reviews drafts on a reMarkable: after './go preview --no-serve <report>', send them '_site/<key>/report.pdf' the same way."
+    echo "This is not an environment the human has direct access to, so if you are working on an experiment, send them relevant files to review (e.g. figures and reports)."
+    echo "The human reviews drafts on a reMarkable. After './go render <report> -o .mini/prints/<name>.pdf', send them the PDF the same way (name it for the report, e.g. pipeline.pdf, so it needs no renaming on the tablet). From the second round on, add '--since <commit>' (see /pdf-annotations) so the PDF shows what changed."
+    echo "When opening a PR, subscribe to its activity if you can, and then stop: don't poll it or schedule check-ins to re-read its state. Subscriptions cover CI failures and review comments, and the human will say when something a subscription wouldn't notice (a merge, a base-branch change) needs attention."
     echo
     # The two CLIs, generated rather than pinned here so they can't drift. Both
     # are cheap enough for the synchronous path: `./go` prints its usage in pure
@@ -111,6 +115,24 @@ if [[ -n "${CLAUDE_ENV_FILE:-}" ]]; then
     if ! grep -qs "$project_dir/.venv/bin" "$CLAUDE_ENV_FILE"; then
         echo "export PATH=\"$project_dir/.venv/bin:\$PATH\"" >> "$CLAUDE_ENV_FILE"
         log "added .venv/bin to PATH"
+    fi
+fi
+
+# 3b. Share the render caches between the project's threads. Each thread runs in
+#    its own container, and /mnt/project-files is the one folder they all mount,
+#    so MINI_CACHE_DIR points mini's shareable caches there: the weave cache
+#    (lit-cache: memoized figures and computations, with copies of the figure
+#    files) and the bucket's warm cache (store-cache: content-addressed blobs).
+#    Both write through a temp file and a rename, so concurrent writers are
+#    safe, and a report rendered in one thread takes about two seconds in every
+#    other. A project session says so in CLAUDE_CODE_PROJECTS_SESSION=1; a lone
+#    cloud session, a laptop or the dev container has neither that nor the
+#    folder, and keeps its caches under .mini/. An environment that sets MINI_CACHE_DIR
+#    itself keeps its own value.
+if [[ -n "${CLAUDE_ENV_FILE:-}" && "${CLAUDE_CODE_PROJECTS_SESSION:-}" == 1 && -d /mnt/project-files/ && -z "${MINI_CACHE_DIR:-}" ]]; then
+    if ! grep -qs "MINI_CACHE_DIR" "$CLAUDE_ENV_FILE"; then
+        echo "export MINI_CACHE_DIR=/mnt/project-files/.mini-cache" >> "$CLAUDE_ENV_FILE"
+        log "shared the render caches via MINI_CACHE_DIR"
     fi
 fi
 

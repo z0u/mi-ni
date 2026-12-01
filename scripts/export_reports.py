@@ -27,20 +27,18 @@ from mini.reports import (  # noqa: E402
     save_pins,
     set_alternate,
     set_provenance,
-    set_report_styles,
     write_thumbnails,
 )
 from mini.store import active_profile  # noqa: E402
 
 ROOT = Path(__file__).parent.parent.resolve()
 DOCS = ROOT / "docs"
-REPORT_CSS = DOCS / "report.css"
 
 
 def reports_to_export(paths: list[str]) -> list[Path]:
     """The reports to export — the given ones, or every report under ``docs/``.
 
-    Source-only example scripts (``# mini:source-only``, e.g. ``docs/gpt.py``) are skipped even when named explicitly: the site links to their GitHub source rather than running them, so exporting one (which re-runs its inline compute) is never intended.
+    Source-only example scripts (``# mini:source-only``, e.g. ``docs/gpt.py``) are skipped even when named explicitly: the site links to their GitHub source rather than running them, so exporting one (which re-runs its inline compute) is never intended. So is a Markdown page, which has no bundle: the site build renders it from source.
     """
     if not paths:
         return reports(DOCS)
@@ -49,6 +47,8 @@ def reports_to_export(paths: list[str]) -> list[Path]:
         path = Path(p).resolve()
         if is_report(path):
             keep.append(path)
+        elif path.suffix == ".md":
+            print(f"  skip {path.name}: a Markdown page has no bundle; the site build renders it from source")
         else:
             print(f"  skip {path.name}: source-only example, not a rendered report — see `./go render`")
     return keep
@@ -59,8 +59,11 @@ def bundle_is_stale(path: Path) -> bool:
     return is_stale(path, export_dir(path) / "index.html")
 
 
-def export_one(path: Path) -> Path:
-    """Export *path* to ``.mini/exports/<key>/index.html`` (assets land beside it). Returns the dir."""
+def export_one(path: Path, *, thumbs: bool = True) -> Path:
+    """Export *path* to ``.mini/exports/<key>/index.html`` (assets land beside it). Returns the dir.
+
+    *thumbs* off skips the figure thumbnails, which only the site index reads: a bundle exported for a print (``./go render``) has no use for them. A preview built from such a bundle (``--stale-only``) shows the full figures in its strips; a publish always re-exports, thumbnails and all.
+    """
     out = export_dir(path) / "index.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     # The render rewrites every asset it still produces, and the sync mirrors whatever is
@@ -76,9 +79,10 @@ def export_one(path: Path) -> Path:
         html = set_provenance(html, refs)
     # Small copies of every figure, for the index's strips: made here because this is the
     # one step that holds the figure bytes (the site build fetches only the HTML).
-    html, thumbs = write_thumbnails(html, assets)
     if thumbs:
-        print(f"  thumbs {len(thumbs)} figure(s) -> {assets.relative_to(ROOT)}/thumbs/")
+        html, written = write_thumbnails(html, assets)
+        if written:
+            print(f"  thumbs {len(written)} figure(s) -> {assets.relative_to(ROOT)}/thumbs/")
     out.write_text(html, "utf-8")
     # The PDF is the site build's to print (build_site.PdfMemo), since 2026-09-19; a bundle
     # exported before then still holds one, which the sync would otherwise carry along.
@@ -89,7 +93,7 @@ def export_one(path: Path) -> Path:
 def _weave(script: Path, out: Path) -> str:
     """Weave the literate *script* into the bundle holding *out*, and return the page.
 
-    ``mini.lit.render`` writes the page and the woven Markdown beside it, with figures under the bundle's ``_assets/`` through the report publisher, so the sidecar and the thumbnails read from one place. The Markdown is declared as an alternate rendition, the way the PDF is, so a reader (an agent, mostly) can fetch the text of a published report without parsing the page. The shared stylesheet is inlined here so the bundle stands on its own; the site build re-inlines the current source on top.
+    ``mini.lit.render`` writes the page and the woven Markdown beside it, with figures under the bundle's ``_assets/`` through the report publisher, so the sidecar and the thumbnails read from one place. The Markdown is declared as an alternate rendition, the way the PDF is, so a reader (an agent, mostly) can fetch the text of a published report without parsing the page. The render inlines the shared stylesheet (``docs/report.css``), so the bundle stands on its own; the site build re-inlines the current source on top.
 
     A cell that raised is a failed export: the page would carry the traceback where a figure should be, and the sync would publish it.
     """
@@ -98,8 +102,6 @@ def _weave(script: Path, out: Path) -> str:
         lines = "\n\n".join(f"cell at line {o.cell.line}:\n{o.error}" for o in errors)
         sys.exit(f"export of {script.relative_to(ROOT)} failed: {len(errors)} cell(s) raised\n{lines}")
     html = set_alternate(rendered.html, type=MD_TYPE, href=MD_LEAF)
-    if REPORT_CSS.exists():
-        html = set_report_styles(html, REPORT_CSS.read_text("utf-8"))
     out.write_text(html, "utf-8")
     return html
 

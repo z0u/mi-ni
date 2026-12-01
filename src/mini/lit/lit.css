@@ -1,73 +1,69 @@
-/* The page style for a woven document. Base typography follows scripts/md.css (the site's
- * Markdown pages), figure and table rules follow docs/report.css. */
+/* The page frame for a woven document, on top of base.css (tokens, type, code, tables).
+ *
+ * Where the rest of the CSS lives, and how each reaches a page:
+ *   base.css (beside this)     tokens, type, code, tables; mini.lit.page inlines
+ *                              base + this + the Pygments styles into every page it renders
+ *   docs/report.css            report polish and the print block; inlined after this at
+ *                              render, export and site build (mini.reports.set_report_styles),
+ *                              so an edit there reaches published reports without a re-export
+ *   docs/md-prose.css          a Markdown page's prose: inlined after report.css into a
+ *                              Markdown page (mini.reports.report_styles), so a render, the
+ *                              live server, the site and every print show it
+ *   scripts/md.css             the site's Markdown pages only (the figure strips), inlined
+ *                              by scripts/build_site.py; VS Code's preview reads it with
+ *                              base.css and md-prose.css
+ *   mini/chips.css             the nav and provenance chips the site build injects
+ *   mini/lightbox.css          the click-to-enlarge overlay, injected with its script
+ *   subline/theme.css          inside each subline SVG, reading this page's tokens
+ */
 
 :root {
-  color-scheme: light dark;
-  --bg: #ffffff;
-  --fg: #1a1a1a;
-  --fg-muted: #555555;
-  --link: #0066cc;
-  --border: #dddddd;
-  --code-bg: #f5f5f5;
-  --code-accent: #0066cc;
-  --mark: #fff3a8;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1f1f1f;
-    --fg: #ffffff;
-    --fg-muted: #aaaaaa;
-    --link: #6cb6ff;
-    --border: #5a5a5a;
-    --code-bg: #2d2d2d;
-    --code-accent: #66d9aa;
-    --mark: #6b5d00;
-  }
+  /* The reading measure, and the page's own side inset. Every block in the content
+   * column is capped at --measure and centred; the print stylesheet redefines it in
+   * absolute units (see docs/report.css). */
+  --measure: 40rem;
+  --gutter: 1.5rem;
+  --subfigure-gap: 1.5rem;
 }
 
+/* The page is a vertical flexbox, so the nav and data-provenance chips that
+ * `mini.reports` injects sit above and below the content column in normal flow. */
 body {
-  background-color: var(--bg);
-  color: var(--fg);
-  font-family: "PT Sans", ui-sans-serif, system-ui, sans-serif;
-  font-size: 0.9rem;
-  line-height: 1.6;
   margin: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
 }
+
+/* The content column. `main.lit` spans the page and each block *inside* it is capped
+ * at the reading measure and centred — rather than capping the column as a whole —
+ * which is what lets a figure or a table opt out and take the full page width. */
 main.lit {
-  max-width: 50rem;
-  margin-inline: auto;
-  padding-inline: 1.5rem;
+  flex: 1 0 auto;
+  padding-inline: var(--gutter);
   padding-block: 2rem;
 }
-
-a { color: var(--link); text-decoration: none; }
-a:hover { text-decoration: underline; }
-
-h1, h2, h3, h4, h5, h6 {
-  font-family: "Lora", serif;
-  font-weight: 400;
-  font-feature-settings: "rlig" 1, "calt" 1;
-  margin-top: 1.5em;
-  margin-bottom: 0.5em;
-  line-height: 1.3;
+/* Border-box, so a block with padding (a list's bullet indent, a blockquote, a code
+ * block) shares its right edge with the paragraphs, and so do the notes floated off it. */
+main.lit > * {
+  box-sizing: border-box;
+  max-width: var(--measure);
+  margin-inline: auto;
 }
-h1 { margin-top: 0; font-size: 2.25em; }
-p { margin-block: 1em; }
+/* Figures and tables run the full width of the page, out into the column's margins:
+ * a wide plot or a many-column table gets the room, and anything narrower than the
+ * measure still centres on it. Element selectors, so no report has to opt in. */
+main.lit > :is(figure, table) {
+  max-width: none;
+  margin-block: 3rem;
+}
+/* Display math the same way: KaTeX centres it in its box, so an equation wider than the
+ * measure would start at the column's left edge and overhang to the right. */
+main.lit > div.arithmatex {
+  max-width: none;
+}
 
-code, pre, kbd {
-  font-family: "Fira Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.875em;
-}
-code { background-color: var(--code-bg); padding: 0.1em 0.3em; border-radius: 3px; }
-pre {
-  background-color: var(--code-bg);
-  padding: 1em;
-  border-radius: 4px;
-  border-left: 3px solid var(--code-accent);
-  overflow-x: auto;
-  margin-block: 1.5em;
-}
-pre code { background: none; padding: 0; border-radius: 0; font-size: 1em; }
+/* Highlighted code (Pygments, appended to this sheet by mini.lit.page). */
 .highlight pre { background-color: var(--code-bg); }
 .highlight { background: none; }
 
@@ -83,44 +79,79 @@ pre.running { border-left-color: var(--link); color: var(--fg-muted); animation:
 mark.pending { background: var(--mark); padding: 0 0.2em; border-radius: 2px; font-size: 0.85em; }
 code mark.pending { font-size: inherit; }
 
-/* Anchor links on headings. */
-a.anchor-link { opacity: 0; color: var(--fg-muted); transition: opacity 0.2s ease; }
-a.anchor-link::after { content: '#'; font-size: 0.8em; margin-inline: 0.4em; }
-:hover > a.anchor-link { opacity: 1; }
-
-/* Tables: ragged right by default; a numeric column opts in with `---:` in the Markdown. */
-table { border-collapse: collapse; margin-block: 1.5em; }
-th, td { padding: 0.4em 0.8em; border: 1px solid var(--border); text-align: left; vertical-align: top; }
-th { font-weight: 600; border-bottom: 2px solid var(--border); }
-
-img, video { max-width: 100%; height: auto; }
-
-blockquote {
-  margin-inline: 0;
-  padding-inline: 1em;
-  border-left: 3px solid var(--border);
-  color: var(--fg-muted);
+/* Figures: the box runs the full page width (above), and the body centres within it,
+ * so anything smaller than the page sits over the reading column. Sub-figures sit side
+ * by side and reflow to a stack on a narrow viewport. Captions are muted italic. */
+figure {
+  margin-inline: 0; text-align: center;
 }
-
-/* Figures: centred when narrower than the column; sub-figures sit side by side and
- * reflow to a stack on a narrow viewport. Captions are muted italic. */
-figure { margin-inline: 0; text-align: center; }
-figure img { margin-inline: auto; display: block; }
-figure:has(> figure) { text-wrap: balance; }
-figure:has(> figure) > figure { display: inline-block; vertical-align: top; margin: 0 0.5em; }
+figure img {
+  margin-inline: auto; display: block;
+}
+figure:has(> figure) {
+  display: flex;
+  flex-wrap: wrap;  /* for a browser without `balance` */
+  flex-wrap: balance;
+  justify-content: center;
+  gap: var(--subfigure-gap) 0.5rem;
+}
+figure:has(> figure) > figure {
+  margin: 0;
+}
+/* A caption is prose, so it keeps the reading measure even under a full-width figure.
+ * `100%` is the ceiling for a sub-figure, whose own box is narrower than that. */
 figcaption {
+  max-width: min(var(--measure), 100%);
   margin-top: 0.6em;
+  margin-inline: auto;
   font-size: 0.9em;
   font-style: italic;
   opacity: 0.75;
   text-wrap: balance;
   text-align: center;
 }
+/* The main caption of a sub-figure group is a flex item: a full row of its own (a
+ * `max-width` would cap the basis and let a sub-figure share the row, so the measure is
+ * padding here), and the row gap above it comes off, so it sits under the figures as
+ * any caption does. */
+figure:has(> figure) > figcaption {
+  flex-basis: 100%;
+  box-sizing: border-box;
+  max-width: none;
+  padding-inline: max(0px, calc((100% - var(--measure)) / 2));
+  margin-top: calc(0.6em - var(--subfigure-gap));
+}
+/* A caption rendered from Markdown arrives in a <p>; its margins would pad the caption. */
+figcaption > :is(:first-child, :last-child) {
+  margin-block: 0;
+}
 
-/* Admonitions (pymdownx blocks) and details. */
+/* A themed figure (mini.vis.figures.themed) carries both renders of the plot, and the
+ * page shows one: an explicit theme on the body element wins, and the OS preference
+ * applies only where the body states none. The print rules in docs/report.css pin the
+ * light one. */
+.mini-themed-figure .mini-themed-img-dark { display: none; }
+.mini-themed-figure .mini-themed-img-light { display: block; }
+body[data-theme="dark"] .mini-themed-figure,
+body.dark .mini-themed-figure,
+body.dark-theme .mini-themed-figure {
+  .mini-themed-img-dark { display: block; }
+  .mini-themed-img-light { display: none; }
+}
+@media (prefers-color-scheme: dark) {
+  body:not([data-theme="dark"]):not([data-theme="light"]):not(.dark):not(.dark-theme):not(.light):not(.light-theme)
+    .mini-themed-figure {
+    .mini-themed-img-dark { display: block; }
+    .mini-themed-img-light { display: none; }
+  }
+}
+
+/* Admonitions (pymdownx blocks) and details. Their side padding is --column-inset, so
+ * a margin note inside one can reach past it to the column's edge (Notes, below). */
 .admonition, details {
+  --column-inset: 1em;
   margin-block: 1.5em;
-  padding: 0.6em 1em;
+  padding: 0.6em var(--column-inset);
   border-left: 3px solid var(--link);
   background: var(--code-bg);
   border-radius: 4px;
@@ -129,12 +160,150 @@ figcaption {
 .admonition.warning { border-left-color: #d9822b; }
 .admonition.tip, .admonition.success { border-left-color: #2a9d5c; }
 .admonition.danger, .admonition.error { border-left-color: #c33; }
+.admonition > :first-child { margin-top: 0; }
 .admonition > :last-child { margin-bottom: 0; }
 
 /* Footnotes. */
 .footnote { font-size: 0.9em; color: var(--fg-muted); border-top: 1px solid var(--border); margin-top: 3em; }
 .footnote > hr { display: none; }  /* the border above is the rule; python-markdown writes an <hr> too */
 .footnote-backref { text-decoration: none; }
+
+/* Notes (mini.lit.notes): a footnote's text beside its marker, and a glossary term's
+ * definition at its first use in a section. Where a note shows depends on the room:
+ *   narrow screen   hidden until its marker is hovered or focused (tapped), then a box
+ *                   under the line, across the column; the footnote list stays too
+ *   wide screen     in the right margin, beside the line that cites it; the list keeps
+ *                   only what has no margin note
+ *   paper           in the margin as well, with the page geometry in docs/report.css
+ * Margin notes are right floats, each clearing the one before (`clear: right`), so a
+ * note that would overlap the one above slides down instead. A note in a table cell, a
+ * caption or a heading (`.popover`) cannot float out of its box, so it stays a hover
+ * box everywhere, and its footnote stays in the list. */
+/* How far a block's content sits in from the text column's right edge. Registered as a
+ * length so that `1em` resolves on the padded block, and not in the note's smaller type. */
+@property --column-inset {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+:root {
+  --note-width: 14rem;
+  --note-gap: 1.5rem;
+}
+main.lit { position: relative; }  /* what a hover box spans */
+sup.fnref > a { text-decoration: none; }
+/* A term with a note is marked by a small raised ring after it, drawn in docs/report.css
+ * (which the site re-inlines at build time, so it reaches reports exported before it). */
+dfn.term {
+  font-style: inherit;
+  cursor: help;
+}
+/* A line does not break between a term's last word and its ring, nor between the term
+ * (or the link that holds it), its note, and a stop right after them. The note and the
+ * term itself wrap as usual. */
+.term-end,
+.term-keep { white-space: nowrap; }
+.term-keep > * { white-space: normal; }
+/* A cited work (another experiment) is italic at every use; the dfn above marks the use
+ * that carries its note. */
+cite { font-style: italic; }
+.sidenote {
+  display: none;
+  position: absolute;
+  left: var(--gutter);
+  right: var(--gutter);
+  z-index: 10;
+  max-width: var(--measure);
+  margin-top: 0.3em;
+  margin-inline: auto;
+  padding: 0.5em 0.8em;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.15);
+  font-family: var(--font-sans);
+  font-size: 0.85rem;
+  font-style: normal;
+  font-weight: normal;
+  line-height: 1.45;
+  text-align: left;
+  text-indent: 0;
+  color: var(--fg);
+}
+:is(sup.fnref, dfn.term, a:has(> dfn.term)):is(:hover, :focus, :focus-within) + .sidenote,
+.sidenote:is(:hover, :focus) {
+  display: block;
+}
+.sidenote-number { font-weight: 700; }
+.glossnote-term { font-weight: 700; }
+.glossnote-term::after { content: "."; }
+.sidenote .more > .sidenote-p { display: block; margin-top: 0.4em; }
+
+/* A note in the margin, on a wide screen (below) or on paper, is only its gloss until it
+ * opens, with an ellipsis that takes no width, so it never wraps onto a line of its own. */
+@media print, screen and (min-width: 74rem) {
+  .sidenote:not(.popover) {
+    & .more, & .lead-colon { display: none; }
+    &:has(> .more) > .gloss::after {
+      content: "…";
+      display: inline-block;
+      width: 0;
+      white-space: nowrap;
+    }
+  }
+}
+
+/* Wide enough for the centred column plus a note strip on each side:
+ * 40rem measure + 2 × (14rem note + 1.5rem gap) + 2 × 1.5rem gutter = 74rem. */
+@media screen and (min-width: 74rem) {
+  /* Figures and tables start below any note still running beside the text above them. */
+  main.lit > :is(figure, table, h2, hr, .footnote) { clear: right; }
+  .sidenote:not(.popover) {
+    display: block;
+    position: relative;
+    z-index: auto;
+    float: right;
+    clear: right;
+    width: var(--note-width);
+    max-width: none;
+    margin: 0.3em calc(-1 * (var(--note-width) + var(--note-gap) + var(--column-inset))) 0.8em 0;
+    padding: 0;
+    background: none;
+    border: 0;
+    box-shadow: none;
+    font-size: 0.78rem;
+    color: var(--fg-muted);
+    text-align: justify;
+    hyphens: auto;
+    /* Only the gloss (mini.lit.notes) until the note or its marker is hovered, or
+     * focused: a click on either keeps it open. The rest then opens in a box over the
+     * notes below, so the float keeps its size and nothing else moves. */
+    opacity: 0.6;
+    transition: opacity 0.2s;
+    & .more {
+      position: absolute;
+      top: 100%;
+      left: 0;
+      right: 0;
+      padding-bottom: 0.4em;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+    }
+  }
+  :is(sup.fnref, dfn.term, a:has(> dfn.term)):is(:hover, :focus, :focus-within) + .sidenote:not(.popover),
+  .sidenote:not(.popover):is(:hover, :focus, :focus-within) {
+    opacity: 1;
+    z-index: 5;  /* over the notes below, which are positioned too */
+    & .more { display: block; }
+    & .lead-colon { display: inline; }
+    & > .gloss::after { content: none; }
+  }
+  .sidenote:focus { outline: none; }
+  .footnote li.sidenoted,
+  .footnote.all-sidenoted {
+    display: none;
+  }
+}
 
 /* Colour swatches (see the style-fig skill). */
 .sw { display: inline-block; width: 0.8em; height: 0.8em; border-radius: 2px; margin-inline: 0.5ch; border: 1px solid #8886; background: var(--sw); }
@@ -144,12 +313,19 @@ figcaption {
 /* Definition lists. */
 dl > dt { font-weight: 600; margin-top: 0.8em; }
 
+/* Print: only what the frame needs on its own. The page size, type and page breaks
+ * are docs/report.css's print block, which every rendered report carries. */
 @media print {
   :root { color-scheme: light; }
-  body { font-size: 11pt; }
-  main.lit { max-width: none; padding: 0; }
+  /* Paper has no viewport to fill, and the chips are hidden, so the flexbox comes off. */
+  body { display: block; min-height: 0; }
+  /* The page's own margins are the gutter here (`@page` in the report stylesheet), so
+   * the column rules above carry over unchanged: prose is capped at --measure, and a
+   * figure or table reaches past it to the full width of the printed page. */
+  main.lit { padding: 0; }
   a { color: inherit; }
   a.anchor-link { display: none; }
-  pre, figure, table { break-inside: avoid; }
-  h1, h2, h3 { break-after: avoid; }
+  /* Paper cannot hover, so a note shows only where a stylesheet gives it a margin
+   * (docs/report.css does); otherwise the footnote list carries them all. */
+  .sidenote { display: none; }
 }

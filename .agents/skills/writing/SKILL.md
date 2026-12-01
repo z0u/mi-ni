@@ -11,7 +11,8 @@ Characteristics:
 - Oxford comma; straight (not "smart") quotes, em-dashes sparingly (prefer other punctuation).
 - Calibrate confidence to the evidence: plain declaratives for what was measured or observed. Show how strongly a claim is made: "would start to matter" is weaker than "matters".
 - Verbs agree with which direction is good. Containment, decay and retention run downward, so "no condition reaches 0.1" reads backwards; "falls to" does not.
-- A term the reader may not know gets one short plain-English gloss on first use, in a footnote or a `details` block. Figure captions stay pure legend.
+- A term the reader may not know gets a short plain-English definition: a glossary term if it comes up again (shown beside its first use in each section; see `style-md`), else a footnote. Figure captions stay pure legend.
+- Another experiment is named by its short name ("the gpt-sweep experiment"), with a one-line summary of what it found in a `References` list at the end, so the summary shows beside each mention (see `sci-report` and `style-md`). A design doc or other page names other work the same way.
 - Plain connectives to continue a thought: "So", "But", etc.
 - American spelling and double quotes to match the convention in scientific literature.
 - Alt text for all images: aids vision-impaired people and LLMs alike (see the alt-text skill).
@@ -25,6 +26,9 @@ Anti-patterns:
 - Contrastive conclusions and verdict kickers
 - Committing to unplanned future work
 - Possessives on abstract terms
+- Set-piece lead-ins that announce a hedge or a question ("We hold this loosely:", "One question stays open:"); give the reason, or ask the question
+- Digits where a word gives the size ("added little"), and more than one kind of number in a paragraph
+- A trailing clause that restates what the sentence already said
 
 ## Pacing and structure
 

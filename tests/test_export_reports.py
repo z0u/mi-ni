@@ -25,14 +25,29 @@ def stamp(path: Path, mtime: float) -> None:
 
 
 @pytest.fixture
-def report(tmp_path: Path) -> Path:
+def baked(tmp_path: Path, monkeypatch) -> list[Path]:
+    """Stand-ins for the tooling's baked sources, stamped older than the bundle.
+
+    The real ones are this checkout's own `src/mini/*.css` and page modules, whose mtimes are whenever the repo was cloned — so without a seam every test here would read as stale on a fresh checkout. Two files, a stylesheet and a module, because the set mixes both.
+    """
+    (fake := tmp_path / "baked").mkdir()
+    paths = [fake / "lit.css", fake / "page.py"]
+    for path in paths:
+        path.write_text("")
+        stamp(path, BEFORE)
+    monkeypatch.setattr("mini.reports.baked_sources", lambda: paths)
+    return paths
+
+
+@pytest.fixture
+def report(tmp_path: Path, baked) -> Path:
     """One exported report at `docs/ex-1/`, its bundle newer than every input."""
     (tmp_path / "pyproject.toml").write_text("")
     (docs := tmp_path / "docs" / "ex-1").mkdir(parents=True)
     (nb := docs / "report.py").write_text(_APP)
     (experiment := docs / "experiment.py").write_text("def main(ctx): ...\n")
     (out := tmp_path / ".mini" / "exports" / "ex-1").mkdir(parents=True)
-    (out / "index.html").write_text("<html></html>")
+    (out / "index.html").write_text('<html><main class="lit"></main></html>')
     for p in (nb, experiment, docs, out / "index.html"):
         stamp(p, BEFORE)
     stamp(out / "index.html", BUNDLE_AT)
@@ -45,6 +60,14 @@ def test_a_fresh_bundle_is_not_stale(report):
 
 def test_a_missing_bundle_is_stale(report):
     (export_reports.export_dir(report) / "index.html").unlink()
+    assert export_reports.bundle_is_stale(report) is True
+
+
+def test_a_bundle_from_before_lit_is_stale(report):
+    """An older exporter's page has no `main.lit`, whatever its mtime: the site build cannot print it."""
+    out = export_reports.export_dir(report) / "index.html"
+    out.write_text("<html><marimo-mode>notebook</marimo-mode></html>")
+    stamp(out, BUNDLE_AT)
     assert export_reports.bundle_is_stale(report) is True
 
 
@@ -76,15 +99,35 @@ def test_recompiled_bytecode_is_not_an_edit(report):
     assert export_reports.bundle_is_stale(report) is False
 
 
-def test_a_literate_script_exports_with_its_markdown_face_and_the_report_styles(tmp_path: Path, monkeypatch):
+def test_an_edited_baked_stylesheet_is_stale(report, baked):
+    """The case this was built for: `mini.lit` inlines its stylesheets into every page, so an edit to one dates a bundle whose report and inputs never moved."""
+    stamp(baked[0], AFTER)
+    assert export_reports.bundle_is_stale(report) is True
+
+
+def test_an_edited_baked_module_is_stale(report, baked):
+    """Same for the page shell and the markup `set_provenance`/`set_lightbox` inject, which the bundle carries verbatim."""
+    stamp(baked[1], AFTER)
+    assert export_reports.bundle_is_stale(report) is True
+
+
+def test_the_baked_set_covers_the_tooling_that_every_bundle_embeds():
+    """Guards the drift that motivated globbing the stylesheets: the CSS consolidation added four files beside `lit.css`, and a hand-kept roster missed them."""
+    from mini.reports import baked_sources
+
+    found = {p.name for p in baked_sources() if p.exists()}
+    assert {"base.css", "lit.css", "chips.css", "lightbox.css", "theme.css"} <= found
+    assert {"reports.py", "page.py", "render.py"} <= found
+
+
+def test_a_literate_script_exports_with_its_markdown_face_and_the_report_styles(tmp_path: Path):
     """The join between `mini.lit` and the bundle: the woven page declares `index.md` as a rendition and carries `docs/report.css`."""
     from mini.reports import MD_TYPE, alternates
 
     (tmp_path / "pyproject.toml").write_text("")
     (script := tmp_path / "docs" / "lit" / "report.py").parent.mkdir(parents=True)
     script.write_text('# title: Lit\n\n"""Intro."""\n\nx = 1\n\nf"""x is {x}."""\n')
-    (css := tmp_path / "report.css").write_text("main.lit { color: rebeccapurple }")
-    monkeypatch.setattr(export_reports, "REPORT_CSS", css)
+    (tmp_path / "docs" / "report.css").write_text("main.lit { color: rebeccapurple }")
     (out := tmp_path / ".mini" / "exports" / "lit" / "index.html").parent.mkdir(parents=True)
 
     html = export_reports._weave(script, out)
