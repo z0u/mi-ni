@@ -191,6 +191,19 @@ class Apparatus(ABC, Generic[V]):
         """
         ...
 
+    def launch_queued(self, store: MemoStore) -> list[str]:
+        """Start staged tasks that are waiting for a worker slot; return their keys.
+
+        A backend that caps its own concurrency (local: ``max_workers``) leaves the overflow of a batch claimed RUNNING but unlaunched. ``tick`` and the watch loop call this so a freed slot doesn't wait for the next batch. Default: nothing queues (Modal schedules its own containers).
+        """
+        return []
+
+    def refresh_queued(self, store: MemoStore, rec: dict[str, Any]) -> None:
+        """Bring a RUNNING task that is still waiting for a slot up to this apparatus's config.
+
+        A queued task launches later, possibly after a restart and from a new shell, so the tick that finds it waiting re-stages it with the config it would launch it with now. Default: nothing queues.
+        """
+
     def cancel(self, store: MemoStore, keys: list[str] | None = None) -> list[str]:
         """Stop in-flight tasks, mark them CANCELLED, and return their keys.
 
@@ -232,7 +245,7 @@ class Apparatus(ABC, Generic[V]):
 
         reaped: list[str] = []
         for rec in store.records() if records is None else records:
-            if rec.get("state") != RunState.RUNNING or self._is_task_alive(rec):
+            if rec.get("state") != RunState.RUNNING or self._is_task_alive(rec, store):
                 continue
             # Re-read before settling: a worker writes its final state *then* exits,
             # so if it's gone yet the record still says RUNNING it died mid-run. The
@@ -247,7 +260,7 @@ class Apparatus(ABC, Generic[V]):
             reaped.append(rec["key"])
         return reaped
 
-    def _is_task_alive(self, rec: dict[str, Any]) -> bool:
+    def _is_task_alive(self, rec: dict[str, Any], store: MemoStore) -> bool:
         """Is this RUNNING task's worker still alive?
 
         Defaults to ``True`` (unknown → alive): a backend with no liveness probe never reaps a task it can't confirm is dead. False negatives (marking a live task dead) are far more harmful than false positives (letting a stale record linger).

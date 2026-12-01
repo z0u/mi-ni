@@ -27,6 +27,8 @@
         ".codex/skills": true
     },
     "markdown.styles": [
+        "src/mini/lit/base.css",
+        "docs/md-prose.css",
         "scripts/md.css"
     ],
 }

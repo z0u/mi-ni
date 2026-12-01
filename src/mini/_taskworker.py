@@ -7,21 +7,23 @@ Loads the cloudpickled call, runs it with the data-dir + progress context (so ``
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Generator
 
 import cloudpickle
 
-from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from itertools import count
 from math import isfinite
 
+from mini import compile_cache
 from mini._queues import EndOfQueue
+from mini._sysmetrics import SystemSampler, interval_from_env
 from mini._watchdog import Watchdog, WatchdogStall
 from mini.memo import MemoStore
 from mini.progress import progress_context
@@ -154,6 +156,10 @@ class _MemoSink:
             "metrics_wrong_way": dict(self._wrong_way),
             "metric_goals": {k: g for k, g in resolved.items() if g},
         }
+
+    def step(self) -> int | None:
+        """The latest step emitted, for the system sampler to tag its rows with."""
+        return self._last[0] if self._last else None
 
     def get(self, /, block: bool = True, timeout: float | None = None) -> Any:
         del block, timeout
@@ -312,7 +318,7 @@ def _phase_hook(
             record(phase=None, phase_until=None, phase_at=now, heartbeat_at=now)
 
     @contextmanager
-    def phase(label: str, timeout_s: float) -> Iterator[None]:
+    def phase(label: str, timeout_s: float) -> Generator[None]:
         # The watchdog's budget goes on first and comes off last, so it covers the two
         # stamps as well as the span between them. Those stamps are control-plane writes
         # — a store-wide ``flock`` locally, a network round trip on Modal — and they make
@@ -362,6 +368,11 @@ def _stall_handler(
     return abort_stalled
 
 
+def _cache_fields(cache: compile_cache.SharedCache | None) -> dict[str, Any]:
+    """What the attempt took from the shared compilation cache, as settled-record fields."""
+    return {"compile_cache": summary} if cache is not None and (summary := cache.summary()) else {}
+
+
 def execute_task(
     store: MemoStore,
     key: str,
@@ -374,6 +385,7 @@ def execute_task(
     experiment: str | None = None,
     watchdog_s: float | None = None,
     watchdog_grace_s: float | None = None,
+    compile_backend: Callable[[], compile_cache.Backend] | None = None,
 ) -> None:
     """Run one memoized call and persist its result/state — backend-agnostic.
 
@@ -388,6 +400,8 @@ def execute_task(
     *experiment* is the experiment this task belongs to. It powers ref provenance both ways: refs the step writes are stamped with it (:func:`_producer_stamp`), and refs the step *resolves* land on the settled record as ``upstream_refs`` — the evidence the driver aggregates into ``lineage.upstreams``, without the experiment declaring its deps by hand.
 
     *watchdog_s* arms the progress watchdog: if the task's ``(step, total)`` hasn't advanced in that many seconds, the worker settles its own record FAILED (with an all-thread stack dump as the traceback) and hard-exits — a silent wedge becomes a fast, retryable failure instead of burning the whole role ``timeout`` (see :mod:`mini._watchdog`). It covers the task call only — result upload rides on the role timeout as before. *watchdog_grace_s* is the looser threshold that applies until the first progress emission, so one-off setup (tokenization, compilation) doesn't force the watchdog loose. Spans *inside* the call that legitimately make no step progress get the same treatment on demand, via :func:`~mini.progress.blocking_phase` — which ``mini.store``'s transfers already declare for themselves.
+
+    *compile_backend* builds the backend of the shared JAX compilation cache (:mod:`mini.compile_cache`), used when ``MINI_COMPILE_CACHE`` turns it on. What the attempt took from the cache lands on its settled record as ``compile_cache``.
     """
 
     def record(**fields: Any) -> bool:
@@ -416,8 +430,19 @@ def execute_task(
         return  # superseded before we even started — nothing here is wanted anymore
     producer = _producer_stamp(experiment, store, key)
     resolved: dict[str, dict[str, Any] | None] = {}
+    # GPU/CPU/RAM samples for this attempt, beside its result (see mini._sysmetrics). Closed with
+    # the call, so the last row and summary land before the result is committed.
+    sys_s = interval_from_env()
+    sampler = (
+        SystemSampler(store.sysmetrics_path(key, gen), record, sys_s, step=sink.step)
+        if sys_s is not None
+        else nullcontext()
+    )
+    shared_cache = None
     try:
         with (
+            compile_cache.attempt(compile_backend) as shared_cache,
+            sampler,
             data_dir_context(store.data_dir),
             store_context(artifacts) if artifacts is not None else nullcontext(),
             producer_context(producer) if producer is not None else nullcontext(),
@@ -447,7 +472,7 @@ def execute_task(
         # Which shared refs this step resolved (and whose experiment wrote each) —
         # the per-task evidence the driver rolls up into ``lineage.upstreams``.
         extra = {"upstream_refs": _upstream_refs(resolved)} if resolved else {}
-        record(state=RunState.DONE, heartbeat_at=now, finished_at=now, **extra)
+        record(state=RunState.DONE, heartbeat_at=now, finished_at=now, **extra, **_cache_fields(shared_cache))
     except Exception as exc:
         tb = traceback.format_exc()
         store.error_path(key, gen).write_text(tb)
@@ -462,12 +487,14 @@ def execute_task(
             heartbeat_at=now,
             finished_at=now,
             **extra,
+            **_cache_fields(shared_cache),
         )
 
 
 def run_task(data_dir: Path, key: str) -> None:
     """Local subprocess entry: read the staged call from disk and run it."""
     store = MemoStore(data_dir)
+    launched_env = dict(os.environ)  # before the task or its hooks can change it; siblings launch from this
     fn, args, hooks, gen, watchdog_s, watchdog_grace_s = store.read_call(key)
     # Project-scoped artifact store sits beside the experiment's data dir (or the
     # shared HF bucket, if MINI_STORE_BUCKET is set), so a blob put here resolves
@@ -485,7 +512,14 @@ def run_task(data_dir: Path, key: str) -> None:
         experiment=data_dir.name,
         watchdog_s=watchdog_s,
         watchdog_grace_s=watchdog_grace_s,
+        # One cache per checkout, beside the experiments (it has no memo state, so `mini` never lists it as one).
+        compile_backend=lambda: compile_cache.LocalBackend(data_dir.parent / "compile-cache"),
     )
+    # This record has settled, so its slot is free: hand it to the next queued task,
+    # which keeps a capped local run draining with no driver attached.
+    from mini.local_apparatus import launch_queued
+
+    launch_queued(store, launched_env)
 
 
 def main() -> None:

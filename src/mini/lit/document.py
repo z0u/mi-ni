@@ -6,6 +6,14 @@ A script is a plain Python module, so ruff, ty, and the IDE see every cell. A to
 Cells run top to bottom in one shared namespace, and the prose between them is rendered against that namespace *as it stands at that point*. Prose that quotes a value is an f-string (``rf'''…{best.mean:.2f}…'''``), evaluated as the Python it is, one field at a time, so the names it reads are visible to ruff, ty, vulture, and go-to-definition, and a helper call like ``{h2_figure(res)}`` or a comprehension building table rows works as it would anywhere else; a literal brace in one is doubled as usual. A plain string is static prose, shown as written. The result of weaving is plain Markdown (:attr:`Woven.markdown`), which :mod:`mini.lit.page` turns into HTML.
 
 Only two things here are not plain Python or plain Markdown: a cell's last expression is displayed (a ``str`` is Markdown, an object with ``_repr_html_`` is HTML, a matplotlib figure is saved and shown), and :func:`stop` ends execution early — the rest of the prose still renders, with every unresolved name shown as a *pending* mark, so a preregistration reads whole before its results exist.
+
+A figure can be plain Markdown too: an image, then a ``/// caption`` block, which wraps the image in a ``<figure>`` with the caption under it (:mod:`mini.lit.page`). An image the Markdown links by a path on disk, relative to the script or absolute, is written out through the publisher like any other figure and linked there (:meth:`Runner._publish_images`), so the page carries it wherever it is read::
+
+    ![A training batch drawn as a cube.](public/pooling.svg)
+
+    /// caption
+    The loss pools over positions, then over the batch.
+    ///
 """
 
 from __future__ import annotations
@@ -24,12 +32,18 @@ import traceback
 import types
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from typing import Any, NoReturn
+from urllib.parse import unquote
 
 from mini.reports import Publisher, current_publisher, use_publisher
 
 __all__ = ["Document", "Prose", "Cell", "Woven", "Stop", "stop", "parse", "is_literate_script", "Runner"]
+
+# A Markdown image's opening, ``![alt](``, and its source: a bare URL or one in angle brackets.
+# The alt text may hold escaped brackets.
+_MD_IMAGE_RE = re.compile(r"(!\[(?:[^\]\\]|\\.)*\]\()(<[^>\n]+>|[^)\s]+)")
+_URL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//|#)", re.IGNORECASE)
 
 HEADER_RE = re.compile(r"^#\s*([\w-]+):\s*(.+?)\s*$")
 H1_RE = re.compile(r"^# (.+)$", re.MULTILINE)
@@ -83,10 +97,14 @@ def parse(path: Path | str, text: str | None = None) -> Document:
 
     Metadata is the run of ``# key: value`` comment lines before the first code. A top-level expression statement that is a string literal is prose, dedented, and the code between prose statements is a cell (comments alone are not one); a ``# %%`` line splits a cell in two where prose would not fit. A string anywhere else (a docstring in a function, a value) is code, so a *variable* docstring hung under a constant reads as prose here — write it as a comment.
 
+    A Markdown page (``.md``) is one piece of static prose with no metadata, so it goes through the same weave and page as a script: a design doc prints the way a report does.
+
     An f-string at the top level is prose too, evaluated field by field when woven (see :meth:`Runner._prose`): its text here carries each field as a ``{expr}`` placeholder, which is also how a field renders past a :func:`stop`.
     """
     path = Path(path)
     text = path.read_text() if text is None else text
+    if path.suffix == ".md":
+        return Document(path, {}, (Prose(text, 1),))
     lines = text.splitlines(keepends=True)
     segments: list[Prose | Cell] = []
     cursor = 1  # the first cell starts past the header, so ``# code: show`` is not shown as code
@@ -308,7 +326,7 @@ class _ThreadStdout:
         return getattr(self.real, name)
 
     @contextlib.contextmanager
-    def capture(self) -> Iterator[io.StringIO]:
+    def capture(self) -> Generator[io.StringIO]:
         tid = threading.get_ident()
         self.captures[tid] = buf = io.StringIO()
         try:
@@ -430,7 +448,7 @@ class Runner:
         if out.stdout:
             parts.append(f'<pre class="stdout">{html.escape(out.stdout)}</pre>\n')
         if out.value:
-            parts.append(f"\n{out.value}\n")
+            parts.append(f"\n{self._publish_images(out.value)}\n")
         if out.error:
             parts.append(_error_block(out.error))
         return parts
@@ -501,12 +519,31 @@ class Runner:
         *lenient* is the state past a :func:`stop`: a field that fails to evaluate renders as a pending mark with its source as the label, while the fields that do evaluate still show their values, so a heading or a paragraph is never hidden by one value the script has not computed yet.
         """
         if seg.fstring is None:
-            return seg.text
+            return self._publish_images(seg.text)
         try:
             text = self._eval_fstring(seg.fstring, ns, lenient=lenient)
-            return _dedent(re.sub(rf"(?m)^{re.escape(seg.indent)}", "", text) if seg.indent else text)
+            return self._publish_images(
+                _dedent(re.sub(rf"(?m)^{re.escape(seg.indent)}", "", text) if seg.indent else text)
+            )
         except Exception as e:
             return _error_block(f"{self.path}:{seg.line}: {type(e).__name__}: {e}")
+
+    def _publish_images(self, text: str) -> str:
+        """*text* with each Markdown image that names a file on disk written out through the publisher and linked there.
+
+        A path is read relative to the script, or as an absolute path; the asset takes the file's name, so ``public/pooling.svg`` lands at ``_assets/pooling.svg``. A URL, or a path that names no file, is left as written, and so is everything with no publisher (a site build of a Markdown page, which resolves its images to the site).
+        """
+        if self.publish is None:
+            return text
+        publish = self.publish
+
+        def link(m: re.Match[str]) -> str:
+            src = m[2][1:-1] if m[2].startswith("<") else m[2]
+            if _URL_RE.match(src) or not (path := self.path.parent / unquote(src)).is_file():
+                return m[0]
+            return m[1] + publish.asset_url(path, name=path.name)
+
+        return _MD_IMAGE_RE.sub(link, text)
 
     def _eval_fstring(self, node: ast.JoinedStr, ns: dict[str, Any], *, lenient: bool) -> str:
         parts: list[str] = []

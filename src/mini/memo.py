@@ -28,16 +28,27 @@ import textwrap
 import time
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Generator
 from contextlib import contextmanager
 from pathlib import Path, PurePath
-from typing import Any, Callable, Iterator, cast
+from typing import Any, Callable, Iterator, TypeIs, cast
 
 import cloudpickle
 
+from mini._sysmetrics import read_rows
 from mini.runs import SETTLED, RunState, _atomic_write, _merge_json
 
-__all__ = ["task_key", "task_key_parts", "RecordStore", "LocalRecordStore", "MemoStore", "PollCache", "META_KEY"]
+__all__ = [
+    "task_key",
+    "task_key_parts",
+    "module_values",
+    "reachable_values",
+    "RecordStore",
+    "LocalRecordStore",
+    "MemoStore",
+    "PollCache",
+    "META_KEY",
+]
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +66,10 @@ META_KEY = "__run__"
 
 
 def _is_project_file(path: str | Path) -> bool:
+    # Frozen stdlib modules (``importlib._bootstrap``, which defines ``importlib.util.module_from_spec``) name no
+    # file at all, so the path test below would take them for project code.
+    if str(path).startswith("<frozen "):
+        return False
     rf = str(Path(path).resolve())
     return "site-packages" not in rf and "/lib/python3" not in rf and not rf.startswith(_MINI_DIR)
 
@@ -102,6 +117,110 @@ def _attr_chain_refs(fn: Callable) -> list[Any]:
     return refs
 
 
+def _module_value_refs(fn: Callable) -> list[tuple[str, Any]]:
+    """Plain values reached through attribute chains rooted at a project module (``ex.GATE``), as ``(dotted name, value)``.
+
+    The chain walk in :func:`_attr_chain_refs` keeps only the code it lands on; this one keeps the values, for :func:`module_values`. Rooted at a *project* module only: a chain into the stdlib or a library (``sys.argv``, ``np.pi``) is either machine state or a constant the source fingerprint already treats as opaque.
+    """
+    code = getattr(fn, "__code__", None)
+    g = getattr(fn, "__globals__", {})
+    if code is None:
+        return []
+    refs: list[tuple[str, Any]] = []
+    for c in _nested_codes(code):
+        chain: Any = None
+        dotted = ""
+        for ins in dis.get_instructions(c):
+            if ins.opname == "LOAD_GLOBAL" and isinstance(g.get(ins.argval), types.ModuleType):
+                chain, dotted = g[ins.argval], g[ins.argval].__name__
+            elif ins.opname == "LOAD_ATTR" and isinstance(chain, types.ModuleType):
+                owner, chain, dotted = chain, getattr(chain, ins.argval, None), f"{dotted}.{ins.argval}"
+                if isinstance(chain, types.ModuleType):
+                    continue  # ``ex.ex223.GATE``: keep walking into the sibling module
+                if chain is not None and not callable(chain) and _is_project_source(owner):
+                    refs.append((dotted, chain))
+                chain = None
+            else:
+                chain = None
+    return refs
+
+
+def reachable_values(fn: Callable, encode: Callable[[Any], str | None]) -> tuple[dict[str, str], dict[str, Any]]:
+    """Every plain value *fn* reads, transitively over the project code it calls, split into what *encode* can fingerprint and what it cannot.
+
+    Returns ``(tracked, untracked)``: ``{"experiment.GATE": "0.02", "arrays": "..."}`` and ``{"models": <the dict>}`` — the second keyed by the name the code uses, for the caller to warn about what matters to it. Values are bare globals, closure cells, and attribute chains rooted at a project module (``ex.GATE``).
+
+    Evidence :func:`task_key_parts` leaves out, in two ways. A constant read as a module attribute is not in the code fingerprint at all, because the chain walk was built to reach *code* (``utils.helper``); adding it to task evidence would change the fingerprint of every task that reads a sibling's constants, and a spurious re-run there is a training run. And a bare global with no stable JSON encoding — a NumPy array, a dict of them — is skipped silently, since for a task that is usually a lookup table the source already spells out. So this is a separate walk, for a cache whose spurious miss costs seconds and whose caller can encode more: ``mini.lit``'s figure cache folds the tracked values in and warns about the rest.
+    """
+    tracked: dict[str, str] = {}
+    untracked: dict[str, Any] = {}
+    done: set[int] = set()  # by identity: a ``functools.wraps`` wrapper shares its target's qualname
+
+    def note(name: str, value: Any) -> None:
+        if isinstance(value, (types.ModuleType, type)) or callable(value) or _is_dunder(name.rpartition(".")[2]):
+            return
+        if (js := encode(value)) is not None:
+            tracked[name] = js
+        else:
+            untracked[name] = value
+
+    def walk(obj: Any, *, root: bool = False) -> None:
+        for f in _project_functions(obj, any_source=root):
+            if id(f) in done:
+                continue
+            done.add(id(f))
+            for dotted, value in _module_value_refs(f):
+                note(dotted, value)
+            for name, ref in _global_and_closure_refs(f):
+                note(name, ref)
+                walk(ref)
+
+    walk(fn, root=True)  # the root is walked wherever it lives: a library wrapper's closure holds the project code
+    return tracked, untracked
+
+
+def _global_and_closure_refs(fn: types.FunctionType) -> list[tuple[str, Any]]:
+    """The globals *fn* loads by name, from every nested code object, plus its closure cells, as ``(name, value)`` pairs.
+
+    Narrower than :func:`_named_refs`, which reads ``co_names`` whole and so takes an attribute for a global of the same name (``self.metrics`` for a module-level ``metrics``). Code evidence can afford that, a source fingerprint is cheap; a value walk cannot, when the global is a 10 MB dict digested on every call. The task walk keeps its wider net, since narrowing it would move the fingerprint of every task it over-tracked.
+    """
+    g = fn.__globals__
+    names = {
+        ins.argval
+        for c in _nested_codes(fn.__code__)
+        for ins in dis.get_instructions(c)
+        if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS")
+    }
+    refs: list[tuple[str, Any]] = [(n, g[n]) for n in sorted(names) if n in g]
+    for name, cell in zip(fn.__code__.co_freevars, fn.__closure__ or (), strict=False):
+        try:
+            refs.append((name, cell.cell_contents))
+        except ValueError:
+            pass
+    return refs
+
+
+def _project_functions(obj: Any, *, any_source: bool = False) -> list[types.FunctionType]:
+    """*obj* as the project functions it stands for: itself, the function under a bound method, or a class's methods."""
+    if isinstance(obj, types.MethodType):
+        obj = obj.__func__
+    if isinstance(obj, type):
+        # Deferred annotations (3.14) put an ``__annotate_func__`` in every annotated class, closing over the class namespace as ``__classdict__``; it computes ``__annotations__``, never a result, so it is not evidence.
+        members = [
+            m.__func__ if isinstance(m, (staticmethod, classmethod)) else m
+            for k, m in vars(obj).items()
+            if k not in ("__annotate__", "__annotate_func__")
+        ]
+        return [m for m in members if isinstance(m, types.FunctionType) and (any_source or _is_project_source(m))]
+    return [obj] if isinstance(obj, types.FunctionType) and (any_source or _is_project_source(obj)) else []
+
+
+def module_values(fn: Callable) -> dict[str, str]:
+    """The plain values *fn* reads off project modules, transitively: ``{"experiment.GATE": canonical json}`` — see :func:`reachable_values`."""
+    tracked, _ = reachable_values(fn, lambda v: _value_json(v, default=_builtin_name))
+    return {k: v for k, v in tracked.items() if "." in k}
+
+
 def _collect_class(cls: type, seen: dict[str, str]) -> None:
     """Collect a class's source, then traverse its methods' *references*.
 
@@ -126,15 +245,22 @@ def _collect_class(cls: type, seen: dict[str, str]) -> None:
     _collect_deferred(_import_time_chain(cls), seen)
 
 
-def _value_json(obj: Any) -> str | None:
+def _value_json(obj: Any, *, default: Callable[[Any], Any] | None = None) -> str | None:
     """A stable JSON encoding of a plain value, or ``None`` if it has none.
 
-    No ``default=`` fallback here: an exotic object's ``repr`` can embed a memory address, which would make the fingerprint differ every process — worse than not tracking the value at all. Stable-or-skip.
+    No ``repr`` fallback here: an exotic object's ``repr`` can embed a memory address, which would make the fingerprint differ every process — worse than not tracking the value at all. Stable-or-skip. A *default* may name what it knows and must raise ``TypeError`` for the rest.
     """
     try:
-        return json.dumps(_canonical(obj), sort_keys=True)
+        return json.dumps(_canonical(obj), sort_keys=True, default=default)
     except TypeError, ValueError:
         return None
+
+
+def _builtin_name(obj: Any) -> list[str]:
+    """A builtin (``max`` as an op's channel rule) keys by name: it has no source to fingerprint and its repr is stable."""
+    if isinstance(obj, types.BuiltinFunctionType):
+        return ["builtin", f"{obj.__module__}.{obj.__qualname__}"]
+    raise TypeError(f"no stable encoding for {type(obj).__name__}")
 
 
 def _named_refs(fn: Callable) -> list[tuple[str | None, Any]]:
@@ -606,13 +732,86 @@ def _collect_sources(fn: Callable, seen: dict[str, str]) -> None:
             _collect_sources(obj, seen)
         elif isinstance(obj, type) and _is_project_source(obj):
             _collect_class(obj, seen)
-        elif name is not None and not isinstance(obj, types.ModuleType) and not callable(obj):
+        elif name is not None and not _is_dunder(name) and not isinstance(obj, types.ModuleType) and not callable(obj):
             # A plain value referenced by name (a module-level LR, a config table):
             # fold its canonical JSON in, so editing the *value* invalidates like
             # editing code. Skipped when it has no stable encoding (see _value_json).
             if (js := _value_json(obj)) is not None:
                 seen[f"{qualname}::{name}"] = js
+    for module in _escaping_path_modules(fn):
+        _collect_path_module(module, seen)
     _collect_deferred(_bytecode_imports(fn) + _import_time_chain(fn), seen)
+
+
+def _is_dunder(name: str) -> bool:
+    """A module attribute the import system sets (``__file__``, ``__name__``), not a value the project chose.
+
+    ``__file__`` in particular is an absolute path, so folding it in would make the evidence differ between checkouts and machines, and a helper that loads a sibling by path reads it.
+    """
+    return name.startswith("__") and name.endswith("__")
+
+
+def _is_path_loaded(obj: Any) -> TypeIs[types.ModuleType]:
+    """Whether *obj* is a project module loaded by file path and left out of ``sys.modules``.
+
+    Experiments load a sibling this way (``spec_from_file_location``, then ``del sys.modules[...]``) so their task bodies still cloudpickle by value. Such a module has no importable name, so the deferred walk can't find it on ``sys.path``; only the live object leads to it.
+    """
+    if not isinstance(obj, types.ModuleType) or sys.modules.get(obj.__name__) is obj:
+        return False
+    file = getattr(obj, "__file__", None)
+    return isinstance(file, str) and _is_project_file(file)
+
+
+def _escaping_path_modules(fn: Callable) -> list[types.ModuleType]:
+    """Path-loaded modules *fn* loads by name and then uses as a value, rather than as the root of an attribute chain.
+
+    ``sib.helper(x)`` needs nothing here: the chain walk in :func:`_attr_chain_refs` lands on ``helper``. But ``return _SIB`` or ``f(sib)`` hands the module itself on, and whatever reaches into it later (``P = _get(); P.helper(x)``) holds it in a local the chain walk can't follow. So the module counts whole.
+    """
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return []
+    g = getattr(fn, "__globals__", {})
+    cells: dict[str, Any] = {}
+    for name, cell in zip(code.co_freevars, getattr(fn, "__closure__", None) or (), strict=False):
+        try:
+            cells[name] = cell.cell_contents
+        except ValueError:
+            pass
+    out: list[types.ModuleType] = []
+    for c in _nested_codes(code):
+        loaded: types.ModuleType | None = None  # a module just loaded, awaiting its next instruction
+        for ins in dis.get_instructions(c):
+            if loaded is not None and ins.opname != "LOAD_ATTR" and all(m is not loaded for m in out):
+                out.append(loaded)
+            loaded = None
+            if ins.opname == "LOAD_GLOBAL" and _is_path_loaded(v := g.get(ins.argval)):
+                loaded = v
+            elif ins.opname == "LOAD_DEREF" and _is_path_loaded(v := cells.get(ins.argval)):
+                loaded = v
+        if loaded is not None and all(m is not loaded for m in out):
+            out.append(loaded)
+    return out
+
+
+def _collect_path_module(module: types.ModuleType, seen: dict[str, str]) -> None:
+    """Fold a path-loaded module in whole: its source, and what its own functions and classes reach.
+
+    The source covers edits to the file itself; walking its members follows them into the project code they call, as the reference walk would for a helper reached by name. A path-loaded module bound inside it (``ex2219.ex2216``) is reachable through it, so it counts whole too.
+    """
+    key = f"module:{module.__name__}"
+    if key in seen:
+        return
+    try:
+        seen[key] = _without_docstrings(Path(cast(str, module.__file__)).read_text())
+    except OSError, SyntaxError:
+        return
+    for obj in vars(module).values():
+        if isinstance(obj, types.FunctionType) and obj.__module__ == module.__name__:
+            _collect_sources(obj, seen)
+        elif isinstance(obj, type) and obj.__module__ == module.__name__:
+            _collect_class(obj, seen)
+        elif _is_path_loaded(obj):
+            _collect_path_module(obj, seen)
 
 
 @functools.lru_cache(maxsize=256)
@@ -812,15 +1011,24 @@ class LocalRecordStore(RecordStore):
         self.root = Path(root)
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         self.root.mkdir(parents=True, exist_ok=True)
         with open(self.root / ".lock", "w") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             yield  # released when the file closes
 
     def read(self, key: str) -> dict[str, Any] | None:
+        # A rename is atomic on a local disk, but a shared-folder mount (virtiofs, as in a devcontainer on
+        # macOS) can show a reader the name missing mid-rename, between `exists` and the open. Retry briefly.
         p = self.root / f"{key}.json"
-        return json.loads(p.read_text()) if p.exists() else None
+        for delay in (0.01, 0.05, 0.2, None):
+            try:
+                return json.loads(p.read_text()) if p.exists() else None
+            except FileNotFoundError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def write(self, key: str, record: dict[str, Any]) -> None:
         with self._locked():
@@ -894,6 +1102,15 @@ class MemoStore:
         The worker stamps this sidecar next to the result (see :func:`mini._taskworker.execute_task`), so the artifact GC can mark a result's references without unpickling it — no project imports, no arbitrary code, one small read per record however large the result.
         """
         return self.result_dir(key) / (f"result-{gen}.artifacts.json" if gen else "result.artifacts.json")
+
+    def sysmetrics_path(self, key: str, gen: str | None) -> Path:
+        """Where attempt *gen* of *key* appends its system-metric rows (GPU/CPU/RAM; see :mod:`mini._sysmetrics`)."""
+        return self.result_dir(key) / (f"sysmetrics-{gen}.jsonl" if gen else "sysmetrics.jsonl")
+
+    def sysmetrics(self, key: str) -> list[dict[str, Any]]:
+        """The current attempt's system-metric rows, oldest first; ``[]`` for an attempt that recorded none."""
+        p = self.sysmetrics_path(key, self._gen(key))
+        return read_rows(p.read_text()) if p.exists() else []
 
     def result_artifacts(self, key: str) -> list[str] | None:
         """Blob shas the current result references, or ``None`` for a record from before the sidecar existed (unpickle the result to find out)."""
@@ -1029,9 +1246,20 @@ class MemoStore:
         watchdog_s: float | None = None,
         watchdog_grace_s: float | None = None,
     ) -> None:
-        """Stage the cloudpickled call to disk for a local subprocess worker."""
+        """Stage the cloudpickled call to disk for a local subprocess worker, then mark which attempt it belongs to (:meth:`staged_gen`)."""
         self.root.mkdir(parents=True, exist_ok=True)
         self._call(key).write_bytes(cloudpickle.dumps((fn, args, hooks or [], gen, watchdog_s, watchdog_grace_s)))
+        self._staged_marker(key).write_text(gen or "")  # after the call, so the marker never runs ahead of it
+
+    def _staged_marker(self, key: str) -> Path:
+        return self.root / f"{key}.gen"
+
+    def staged_gen(self, key: str) -> str | None:
+        """The attempt whose call is staged for *key*, without unpickling it; ``None`` if nothing (or a call from before the marker) is staged."""
+        try:
+            return self._staged_marker(key).read_text() or None
+        except OSError:
+            return None
 
     def read_call(self, key: str) -> tuple[Callable, tuple, list[Callable], str | None, float | None, float | None]:
         parts = cloudpickle.loads(self._call(key).read_bytes())

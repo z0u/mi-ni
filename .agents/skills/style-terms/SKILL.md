@@ -1,8 +1,8 @@
 ---
 name: style-terms
 description: |
-  Shared terminology for experiment reports: condition vs. cell, etc.
-  Some terms differ slightly from convention, so always use when working on reports.
+  Shared terminology for writing about the experiments: condition vs. cell, measurement vs. read, etc.
+  Some terms differ from convention, so always use before writing reports, design docs, todo items, PR bodies, or code names and docstrings for domain units.
 ---
 
 ## Methodological terms
@@ -27,7 +27,7 @@ Use these terms consistently across all reports.
 
 - trial
 
-  One sampled point in a survey's search space; seed-aggregated, like a condition. "Condition" implies named levels chosen in advance, which a sampled point doesn't have, so use "trial" wherever the point came out of a sampling rule. Surveys have trials and no arms. See the `science` skill for the experiment type.
+  One sampled point in a survey's search space; seed-aggregated, like a condition. "Condition" implies named levels chosen in advance, which a sampled point doesn't have, so use "trial" wherever the point came out of a sampling rule. Surveys have trials and no arms. See `references/surveys.md` in the `sci-report` skill for the experiment type.
 
 - seed
 
@@ -36,6 +36,10 @@ Use these terms consistently across all reports.
 - criterion
 
   One clause of a hypothesis gate. Calling these "conditions" would collide with the design sense above and produces sentences like "every condition a condition misses".
+
+- measurement
+
+  A number taken from a run or a set of runs, together with the rule that produces it: "the holdout-loss measurement", "the three measurements the follow-up changed". Never "read" as a noun. It collides with the verb on the same line ("the read is read on the holdout") and with the reader's own reading, and the human finds it confusing. For "read on" or "read against" as verbs, prefer "scored on", "measured on", or "compared with".
 
 ## Indexing
 

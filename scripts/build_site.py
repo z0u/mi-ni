@@ -18,12 +18,11 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from typing import Any
 
-import markdown as md_lib
-
-from mini.lit.page import FONTS
+from mini.lit.page import is_lit_page
 from mini.report_print import print_bundle, print_stamp
 from mini.reports import (
     PDF_LEAF,
@@ -33,9 +32,7 @@ from mini.reports import (
     alternates,
     export_dir,
     export_key,
-    github_slug,
     insert_base,
-    lightbox_chrome,
     load_pins,
     mark_figures,
     publish_lock,
@@ -45,6 +42,8 @@ from mini.reports import (
     set_alternate,
     set_banner,
     set_lightbox,
+    mark_verdicts,
+    report_styles,
     set_report_styles,
     stray_links,
 )
@@ -57,25 +56,11 @@ DOCS_DIR = WORKSPACE_ROOT / "docs"
 # mini.reports.set_report_styles). Read from source each build, so editing it restyles
 # every published report with no re-export.
 REPORT_CSS = DOCS_DIR / "report.css"
+MD_SITE_CSS = WORKSPACE_ROOT / "scripts" / "md.css"  # a Markdown page's site-only rules (the figure strips)
 
 # The relative dir, beside each report's index.html, holding its externalized assets
 # (figures, data blobs) written by mini.reports.Publisher.
 ASSET_LINK = "_assets"
-
-# Mermaid for Markdown pages, pinned so a diagram renders the same on every build.
-MERMAID_VERSION = "11.12.3"
-MERMAID_URL = f"https://cdn.jsdelivr.net/npm/mermaid@{MERMAID_VERSION}/dist/mermaid.esm.min.mjs"
-
-# Loaded only by a page that holds a diagram, since the bundle is a few MB. Mermaid picks
-# up the reader's colour scheme the way md.css does; a scheme changed after load lands on
-# the next reload.
-MERMAID_SCRIPT = f"""<script type="module">
-import mermaid from "{MERMAID_URL}";
-const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-mermaid.initialize({{ startOnLoad: false, theme: dark ? "dark" : "default" }});
-await mermaid.run();
-</script>
-"""
 
 # Source suffixes that the build renders into a report page (so an author link to one
 # resolves to the rendered result, not the dead source file).
@@ -164,6 +149,8 @@ class LinkResolver:
     source_base: str | None
     site_assets: frozenset[str] = frozenset()
     repo_root: Path | None = None  # used to confirm a link escaping docs/ exists in the repo
+    # Production's URL whatever ``site_base`` is: a PDF links there from every branch (:func:`printable`).
+    production_base: str | None = None
 
     @classmethod
     def discover(cls) -> "LinkResolver":
@@ -190,11 +177,21 @@ class LinkResolver:
         slug = _repo_slug()
         site_base = os.environ.get("MINI_SITE_URL")
         source_base = os.environ.get("MINI_SOURCE_URL")
+        production_base = None
         if slug:
             owner, repo = slug.split("/", 1)
-            site_base = site_base or f"https://{owner}.github.io/{repo}/"
+            production_base = f"https://{owner}.github.io/{repo}/"
+            site_base = site_base or production_base
             source_base = source_base or f"https://github.com/{slug}/blob/main/"
-        return cls(render_map, source_files, site_base, source_base, site_assets, repo_root=WORKSPACE_ROOT)
+        return cls(
+            render_map,
+            source_files,
+            site_base,
+            source_base,
+            site_assets,
+            repo_root=WORKSPACE_ROOT,
+            production_base=production_base,
+        )
 
     def _in_site(self, out: str, *, out_dir: str, externalizing: bool, frag: str) -> str | None:
         """How a page rendering into ``out_dir`` should link *out*, a site-relative path.
@@ -259,7 +256,7 @@ def prepare_dirs_and_resolver() -> LinkResolver:
 
 
 @dataclass(frozen=True)
-class _Bundle:
+class Bundle:
     """One report's exported HTML as read from its source, before any assembly.
 
     ``html`` is ``None`` when there's nothing to assemble (never published, or never exported locally). ``notes`` are log lines the read wants printed — held here rather than printed on the spot, so a concurrent read still logs in report order.
@@ -275,7 +272,7 @@ class _Bundle:
     notes: tuple[str, ...] = ()
 
 
-def _read_bundle(report: Path, *, store, pins: dict[str, str], externalizing: bool) -> _Bundle:
+def _read_bundle(report: Path, *, store, pins: dict[str, str], externalizing: bool) -> Bundle:
     """Read one report's exported ``index.html`` — off the bucket, or from ``.mini/exports/``.
 
     Externalize reads *only* the HTML. The page's ``_assets/`` links stay relative and the ``<base>`` sends them to the bundle on the CDN, so pulling the whole bundle here would fetch megabytes of figures the build has no use for. It's also the one step that waits on the network, which is why it's separable: the reports are independent, so the caller runs these together instead of serially.
@@ -287,13 +284,18 @@ def _read_bundle(report: Path, *, store, pins: dict[str, str], externalizing: bo
         bundle = export_dir(report)
         if not (bundle / "index.html").exists():
             nb_rel = report.relative_to(WORKSPACE_ROOT).as_posix()
-            return _Bundle(None, notes=(f"  ! {key}: not exported locally — run `./go preview {nb_rel}` (skipping)",))
+            return Bundle(None, notes=(f"  ! {key}: not exported locally — run `./go preview {nb_rel}` (skipping)",))
         assets = bundle / ASSET_LINK
         html = (bundle / "index.html").read_text("utf-8")
+        if not is_lit_page(html):
+            nb_rel = report.relative_to(WORKSPACE_ROOT).as_posix()
+            return Bundle(
+                None, notes=(f"  ! {key}: local export predates mini.lit — run `./go preview {nb_rel}` (skipping)",)
+            )
         renditions = tuple(
             p for kind, href in alternates(html).items() if kind != PDF_TYPE and (p := bundle / href).is_file()
         )
-        return _Bundle(html, assets=assets if assets.is_dir() else None, renditions=renditions)
+        return Bundle(html, assets=assets if assets.is_dir() else None, renditions=renditions)
 
     notes: list[str] = []
     revision = pins.get(key)
@@ -304,8 +306,8 @@ def _read_bundle(report: Path, *, store, pins: dict[str, str], externalizing: bo
     html = store.read_export_html(key, revision=revision)
     if html is None:
         notes.append(f"  ! {key}: no synced export on the bucket — run `./go publish` (skipping)")
-        return _Bundle(None, notes=tuple(notes))
-    return _Bundle(html, base_href=store.export_base(key, revision=revision), notes=tuple(notes))
+        return Bundle(None, notes=tuple(notes))
+    return Bundle(html, base_href=store.export_base(key, revision=revision), notes=tuple(notes))
 
 
 @dataclass(frozen=True)
@@ -331,34 +333,115 @@ def _print(serve_from: Path, out: Path, html: str) -> Path | None:
     return print_bundle(serve_from, out, html=html)
 
 
+PRINTS_PREFIX = "prints"
+"""Where the shelf keeps its prints in the bucket: ``prints/<memo key>/<name>.pdf``."""
+
+
+@dataclass
+class PrintShelf:
+    """A public bucket that holds the site's PDFs, so ``gh-pages`` carries none.
+
+    A site PDF is a function of the page it was printed from and the print tooling, which is what :meth:`PdfMemo.key` hashes. So the shelf keys each print on that hash, ``prints/<key>/<name>.pdf``, and a file once written there never changes: a reprint is a new key, and production, every preview, and every tag snapshot that printed the same page link the same file. That is what lets the site keep its PDFs out of Git, where every reprint used to be a fresh blob in the deploy commit and every open PR a full copy of production's prints. The readable *name* is for the reader: the bucket serves it as the file name a browser saves.
+
+    The bucket is ``$MINI_PRINTS_BUCKET``. Listing it needs no token (it is public); writing to it takes ``$MINI_PRINTS_TOKEN``, a token that can write to that bucket and nothing else, so the build's own ``HF_TOKEN`` stays read-only. Opened without a token, the shelf still links what is already on it, and the build puts a fresh print beside the page as before. Every failure falls back the same way, with a warning: a shelf that can't be read or written costs bytes on ``gh-pages``, never a PDF.
+    """
+
+    bucket: str
+    held: set[str]
+    api: Any = None
+    can_write: bool = False
+
+    @classmethod
+    def open(cls) -> "PrintShelf | None":
+        """The shelf named by the environment, or ``None`` when none is named or it can't be listed."""
+        if not (bucket := os.environ.get("MINI_PRINTS_BUCKET")):
+            return None
+        from huggingface_hub import HfApi
+
+        token = os.environ.get("MINI_PRINTS_TOKEN") or None
+        try:
+            listing = HfApi(token=False).list_bucket_tree(bucket, prefix=PRINTS_PREFIX, recursive=True)
+            held = {item.path for item in listing if type(item).__name__ == "BucketFile"}
+        except Exception as e:  # noqa: BLE001 — any failure means no shelf, and the old layout
+            print(f"  ! PDF shelf {bucket}: can't list it ({type(e).__name__}: {e}); PDFs go beside their pages")
+            return None
+        print(f"  PDF shelf: {bucket} ({len(held)} prints{'' if token else '; read-only, no MINI_PRINTS_TOKEN'})")
+        return cls(bucket, held, api=HfApi(token=token) if token else None, can_write=token is not None)
+
+    @staticmethod
+    def path(want: str, name: str) -> str:
+        return f"{PRINTS_PREFIX}/{want}/{name}"
+
+    def url(self, path: str) -> str:
+        return f"https://huggingface.co/buckets/{self.bucket}/resolve/{path}"
+
+    def put(self, local: Path, path: str) -> bool:
+        """Shelve *local* at *path*; ``False`` (with a warning) when the shelf can't take it."""
+        if not self.can_write:
+            return False
+        try:
+            self.api.batch_bucket_files(self.bucket, add=[(str(local), path)])
+        except Exception as e:  # noqa: BLE001 — the page keeps a PDF either way
+            print(
+                f"  ! PDF shelf {self.bucket}: can't write {path} ({type(e).__name__}: {e}); PDF goes beside its page"
+            )
+            return False
+        self.held.add(path)
+        return True
+
+
+def shelf_name(key: str) -> str:
+    """The file name a shelved print is saved as: the page's key, flattened (``m2/ex-2.2.10`` is ``m2-ex-2.2.10.pdf``; a Markdown page's ``m2/design.md`` is ``m2-design.pdf``)."""
+    return f"{PurePosixPath(key.removesuffix('.md')).as_posix().replace('/', '-')}.pdf"
+
+
 @dataclass
 class PdfMemo:
     """The PDFs a previous build printed, so this one prints only what changed.
 
     A report's PDF is a function of the page the build prints from, which already carries the pinned bundle's HTML (naming its figures by immutable, revision-pinned URLs), the current ``report.css``, and every resolved link, plus the print tooling (:func:`mini.report_print.print_stamp`). So the memo keys each report on a hash of those two, kept in ``pdfs.json`` beside the PDFs under ``root``: the same key means the same file, and the report is not printed again. A prose edit reprints one report, a stylesheet edit reprints every report on that branch, and a tooling bump reprints everything once.
 
-    ``root`` is ``$MINI_PDF_MEMO`` when set, which is how the deploy hands a build the previous ``gh-pages`` commit's copy of the site (production's for ``main``, its own preview's for a PR), or ``.mini/pdfs/`` for a local preview. Fresh prints land there too, and :meth:`save` writes the manifest, so the site's own copy is the next build's memo.
+    ``root`` is ``$MINI_PDF_MEMO`` when set, which is how the deploy hands a build the previous ``gh-pages`` commit's copy of the site (production's for ``main``, its own preview's for a PR), or ``.mini/pdfs/`` for a local preview. Fresh prints land there too, and the manifest is written as each one lands and again by :meth:`save`, so the site's own copy is the next build's memo, and a local build that stops partway (a tooling change reprints every report, and the sweep is minutes long) keeps what it printed.
+
+    ``fallbacks`` are further memos, read and never written: the rest of ``$MINI_PDF_MEMO``, split on the path separator. A PDF found there under the same key is copied into ``root`` rather than printed. The deploy gives a preview production's memo this way, so a PR prints only the reports it changed: a PDF's links lead to production from every branch (:func:`printable`), which is what makes an unchanged report's key the same on both. A new PR starts with no memo of its own, and would otherwise print every report.
+
+    ``shelf``, when the build has one (:class:`PrintShelf`), comes first: :meth:`place` links a print already on it without printing or copying anything, and shelves a fresh one. The local memo then only spares a reprint when the shelf can't take it.
     """
 
     root: Path
     stamp: str = field(default_factory=print_stamp)
     printer: Printer = _print
+    fallbacks: tuple[Path, ...] = ()
+    shelf: PrintShelf | None = None
     previous: dict[str, str] = field(init=False)
     current: dict[str, str] = field(init=False, default_factory=dict)
 
     MANIFEST = "pdfs.json"
 
     def __post_init__(self) -> None:
-        manifest = self.root / self.MANIFEST
-        try:
-            self.previous = json.loads(manifest.read_text("utf-8")) if manifest.is_file() else {}
-        except OSError, ValueError:
-            self.previous = {}
+        self.previous = self._read(self.root)
 
     @classmethod
-    def open(cls) -> "PdfMemo":
-        root = os.environ.get("MINI_PDF_MEMO")
-        return cls(Path(root) if root else WORKSPACE_ROOT / ".mini" / "pdfs")
+    def open(cls, shelf: PrintShelf | None = None) -> "PdfMemo":
+        roots = [Path(root) for root in os.environ.get("MINI_PDF_MEMO", "").split(os.pathsep) if root]
+        if roots:
+            return cls(roots[0], fallbacks=tuple(roots[1:]), shelf=shelf)
+        return cls(WORKSPACE_ROOT / ".mini" / "pdfs", shelf=shelf)
+
+    @classmethod
+    def _read(cls, root: Path) -> dict[str, str]:
+        manifest = root / cls.MANIFEST
+        try:
+            return json.loads(manifest.read_text("utf-8")) if manifest.is_file() else {}
+        except OSError, ValueError:
+            return {}
+
+    def _borrow(self, key: str, want: str) -> Path | None:
+        """The PDF of *key* in the first fallback memo that printed it from the same page and tooling, if any."""
+        for root in self.fallbacks:
+            if self._read(root).get(key) == want and (found := root / key / PDF_LEAF).is_file():
+                return found
+        return None
 
     def key(self, printable: str) -> str:
         return hashlib.sha256(f"{self.stamp}\n{printable}".encode()).hexdigest()[:32]
@@ -367,30 +450,71 @@ class PdfMemo:
         """The PDF of *printable* for report *key*: reused from the memo, or printed now. ``None`` when there is no browser to print with."""
         out = self.root / key / PDF_LEAF
         want = self.key(printable)
-        if self.previous.get(key) == want and out.is_file():
+        fresh = self.previous.get(key) != want or not out.is_file()
+        if not fresh:
             print(f"  {key}: PDF unchanged")
+        elif (found := self._borrow(key, want)) is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(found, out)
+            print(f"  {key}: PDF unchanged (main's copy)")
         else:
             out.parent.mkdir(parents=True, exist_ok=True)
             print(f"  {key}: printing PDF (headless Chromium; a few seconds)")
             if self.printer(serve_from, out, printable) is None:
                 return None
         self.current[key] = want
+        if fresh:
+            self._write(self.previous | self.current)  # the previous entries stay until save() prunes them
         return out
+
+    def place(self, key: str, printable: str, *, serve_from: Path, beside: Path) -> str | None:
+        """Where the page links its PDF: the shelf's URL, or else the leaf of a copy written to *beside* (a sibling of the page). ``None`` when there is no browser to print with."""
+        want = self.key(printable)
+        name = shelf_name(key)
+        if self.shelf is not None and (path := self.shelf.path(want, name)) in self.shelf.held:
+            print(f"  {key}: PDF unchanged (on the shelf)")
+            self.current[key] = want
+            return self.shelf.url(path)
+        pdf = self.pdf(key, printable, serve_from=serve_from)
+        if pdf is None:
+            return None
+        if self.shelf is not None and self.shelf.put(pdf, path := self.shelf.path(want, name)):
+            return self.shelf.url(path)
+        shutil.copy2(pdf, beside)
+        return beside.name
 
     def save(self) -> None:
         """Write the manifest of what this build printed or reused; entries for reports the build no longer has are dropped."""
+        self._write(self.current)
+
+    def _write(self, manifest: dict[str, str]) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        (self.root / self.MANIFEST).write_text(json.dumps(self.current, indent=2, sort_keys=True) + "\n", "utf-8")
+        (self.root / self.MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", "utf-8")
+
+
+def print_css(source: Path | None) -> str:
+    """The shared sheets a page prints with, from source, on top of its own: the current ``report.css``, and for a Markdown page (*source* a ``.md``) its prose sheet after it (:func:`mini.reports.report_styles`)."""
+    return report_styles(source or REPORT_CSS)
+
+
+_CLOSED_DETAILS = re.compile(r"<details(?![^>]*\bopen\b)")
+
+
+def open_details(html: str) -> str:
+    """*html* with every ``<details>`` open, for a Markdown page's print: on paper a fold cannot be opened, and the index keeps its report lists in one."""
+    return _CLOSED_DETAILS.sub("<details open", html)
 
 
 _ASSET_REF = re.compile(r"""(?<=["'(])_assets/""")
 
 
-def _printable(bundle: _Bundle, links: LinkResolver, *, from_dir: str, key: str, report_css: str) -> str:
+def printable(bundle: Bundle, links: LinkResolver, *, from_dir: str, key: str, report_css: str) -> str:
     """The page as the PDF prints it: author links resolved to the site and GitHub, the current ``report.css`` on top, and nothing the build adds for a browser (banner, lightbox, deferred figures).
 
-    Links are resolved the externalizing way in either mode, so the PDF's links lead to the published site and its bytes are a function of the report alone (relative, they would carry the loopback port the print served from). The page's own ``#fragment`` links stay bare, which is what makes them in-document jumps in the PDF, so the bundle's figures cannot go through a ``<base>``; externalizing, each ``_assets/`` reference is spelled out against the pinned CDN base instead, and the print fetches them through its cache.
+    Links are resolved the externalizing way in either mode, and against production rather than a preview's URL, so the PDF's links lead to the published site and its bytes are a function of the report alone (relative, they would carry the loopback port the print served from; a preview's, the PR number, and a PR could then never reuse production's PDFs through :class:`PdfMemo`). The page's own ``#fragment`` links stay bare, which is what makes them in-document jumps in the PDF, so the bundle's figures cannot go through a ``<base>``; externalizing, each ``_assets/`` reference is spelled out against the pinned CDN base instead, and the print fetches them through its cache.
     """
+    if links.production_base:
+        links = replace(links, site_base=links.production_base)
     html = resolve_html_links(bundle.html or "", links, from_dir=from_dir, out_dir=key, externalizing=True)
     html = set_report_styles(html, report_css)
     if bundle.base_href:
@@ -405,14 +529,14 @@ def build_reports(
 
     Externalize: read the synced HTML from the bucket, insert one ``<base>`` at ``exports/<key>/`` so its relative ``_assets/`` resolve there, and write only the HTML into ``_site`` (the bytes stay on the bucket CDN). Localize: read the bundle from ``.mini/exports`` and copy its ``_assets/`` beside the HTML so it works offline. Author links are resolved to absolute/relative targets either way.
 
-    The PDF (``report.pdf``, for reading on paper or e-ink) is printed here from the assembled page, through *memo* (:class:`PdfMemo`, opened from the environment when not given) so an unchanged report is not printed again. The page links it from the nav chip and declares it as an alternate rendition; when nothing can print (no browser), the page carries neither.
+    The PDF (``report.pdf``, for reading on paper or e-ink) is printed here from the assembled page, through *memo* (:class:`PdfMemo`, opened from the environment when not given, and closed by :func:`save_pdfs` once the Markdown pages have printed too) so an unchanged report is not printed again, and goes on the print shelf when the build has one (:class:`PrintShelf`) rather than beside the page. The page links it from the nav chip and declares it as an alternate rendition; when nothing can print (no browser), the page carries neither. A print for review, stamped with its commit and marked against an earlier round, is ``scripts/render_report.py``'s, and never the site's: its stamp would change the memo key on every commit.
 
     Returns each built report's :class:`FigureStrip` by key, so :func:`convert_markdown` can expand ``mini:figures`` markers from the HTML this pass already fetched.
     """
     print("Building reports...")
     pins = load_pins(WORKSPACE_ROOT) if externalizing else {}
     memo = memo or PdfMemo.open()
-    report_css = REPORT_CSS.read_text("utf-8") if REPORT_CSS.exists() else ""
+    report_css = print_css(None)
     nbs = reports(DOCS_DIR)
     # Externalized, each read is a round trip to the bucket and the reports don't depend
     # on each other — so read them in one wave and the build waits for the slowest report
@@ -430,7 +554,9 @@ def build_reports(
             print(note)
         if bundle.html is None:
             continue
-        figures = tuple(report_figures(bundle.html, link=ASSET_LINK))
+        # The verdict badges, for a page exported before a render wrote them (a no-op otherwise).
+        bundle = replace(bundle, html=(page_html := mark_verdicts(bundle.html)))
+        figures = tuple(report_figures(page_html, link=ASSET_LINK))
         from_dir = report.parent.relative_to(DOCS_DIR).as_posix()  # where author links resolve
         from_dir = "" if from_dir == "." else from_dir
         nb_rel = report.relative_to(WORKSPACE_ROOT).as_posix()
@@ -440,17 +566,20 @@ def build_reports(
         # The page's own published URL: what its `#fragment` links and its PDF link are
         # spelled out against under the <base>, which would otherwise send both to the bucket.
         page_url = links.resolve(key, from_dir="", out_dir=key, externalizing=True) if bundle.base_href else None
-        printable = _printable(bundle, links, from_dir=from_dir, key=key, report_css=report_css)
+        to_print = printable(bundle, links, from_dir=from_dir, key=key, report_css=report_css)
         # Localizing, the print serves the bundle's own _assets/; externalizing, the printable
         # names them on the CDN, so the serve root holds the page alone.
-        pdf = memo.pdf(key, printable, serve_from=bundle.assets.parent if bundle.assets else dest.parent)
-        pdf_url = None
-        if pdf is not None:
-            shutil.copy2(pdf, dest.parent / PDF_LEAF)
-            pdf_url = f"{page_url}{PDF_LEAF}" if page_url else PDF_LEAF
+        pdf_url = memo.place(
+            key,
+            to_print,
+            serve_from=bundle.assets.parent if bundle.assets else dest.parent,
+            beside=dest.parent / PDF_LEAF,
+        )
+        if pdf_url == PDF_LEAF and page_url:  # beside the page, which the <base> would otherwise send to the bucket
+            pdf_url = f"{page_url}{PDF_LEAF}"
         strips[key] = FigureStrip(key, bundle.base_href, figures, pdf=pdf_url)
 
-        html = resolve_html_links(bundle.html, links, from_dir=from_dir, out_dir=key, externalizing=externalizing)
+        html = resolve_html_links(page_html, links, from_dir=from_dir, out_dir=key, externalizing=externalizing)
         html = set_alternate(html, type=PDF_TYPE, href=pdf_url)  # the build's, in place of any an older export declared
         html = mark_figures(html, link=ASSET_LINK)  # defer offscreen figures; mark them zoomable
         html = set_lightbox(html)  # click a figure for the full-size image, over a dimmed page
@@ -468,9 +597,13 @@ def build_reports(
         for rendition in bundle.renditions:  # a script's Markdown: served beside the page, as on the bucket
             shutil.copy2(rendition, dest.parent / rendition.name)
         print(f"  {key} -> _site/{key}/index.html{' [+base]' if bundle.base_href else ''}")
-    memo.save()
-    shutil.copy2(memo.root / PdfMemo.MANIFEST, SITE_DIR / PdfMemo.MANIFEST)  # so the deployed site is the next memo
     return strips
+
+
+def save_pdfs(memo: PdfMemo) -> None:
+    """Close *memo* once every page is printed, the reports' and the Markdown pages', and put its manifest in the site, so the deployed site is the next build's memo."""
+    memo.save()
+    shutil.copy2(memo.root / PdfMemo.MANIFEST, SITE_DIR / PdfMemo.MANIFEST)
 
 
 def _nav_urls(links: LinkResolver, *, key: str, nb_rel: str, externalizing: bool) -> tuple[str | None, str | None]:
@@ -537,41 +670,44 @@ def site_root(dest: Path) -> str:
     return "../" * depth
 
 
-def copy_md_stylesheet():
-    """Copy the Markdown page stylesheet to _site/."""
-    print("Copying Markdown stylesheet...")
-    css_src = WORKSPACE_ROOT / "scripts" / "md.css"
-    css_dest = SITE_DIR / "md.css"
-    shutil.copy2(css_src, css_dest)
-    print(f"  {css_src.relative_to(WORKSPACE_ROOT)} -> {css_dest.relative_to(WORKSPACE_ROOT)}")
+def markdown_pages() -> list[Path]:
+    """Every Markdown page the site serves: each ``.md`` under ``docs/`` but its ``README.md``."""
+    return sorted(p for p in DOCS_DIR.rglob("*.md") if p.name != "README.md")
 
 
-def _rewrite_md_links(text: str, links: LinkResolver, *, from_dir: str, pretty: bool) -> str:
-    """Resolve relative Markdown link targets (``](./experiment.py)``) before conversion.
+def markdown_page(md_file: Path) -> str:
+    """*md_file* as ``mini.lit`` renders it: the page shell, stylesheets and glossary notes a report gets, with its author links as written.
 
-    Markdown pages never carry an asset ``<base>``, so they're resolved in *localize* mode: a rendered target stays a relative link (clickable offline), a source file becomes an absolute GitHub link, and anything else is left untouched. When publishing (``pretty``), a report link drops its ``index.html`` so it reads ``<key>/``; offline builds keep the explicit file so ``file://`` navigation still works.
+    The same page a review print is made from (``scripts/render_report.py``), so the site, the site's PDF and the review print of a Markdown page agree.
     """
+    from mini.lit.document import Runner, parse
+    from mini.lit.render import compose
 
-    def repl(m: re.Match) -> str:
-        token = m.group(1)
+    html, _ = compose(Runner(md_file).weave(parse(md_file)))
+    return html
+
+
+def _resolve_md_links(html: str, links: LinkResolver, *, from_dir: str, pretty: bool) -> str:
+    """Rewrite the author links in a Markdown page's HTML; warn on the ones left dangling.
+
+    A Markdown page never carries an asset ``<base>``, so its links are resolved in *localize* mode: a rendered target stays a relative link (clickable offline), a source file becomes an absolute GitHub link. When publishing (``pretty``), a report link drops its ``index.html`` so it reads ``<key>/``; offline builds keep the explicit file so ``file://`` navigation still works.
+    """
+    mapping: dict[str, str] = {}
+    for token in stray_links(html, link=ASSET_LINK):
         target = links.resolve(token, from_dir=from_dir, out_dir=from_dir, externalizing=False)
-        if target is None:
-            return m.group(0)
-        return f"]({_strip_index(target) if pretty else target})"
+        if target is not None:
+            mapping[token] = _strip_index(target) if pretty else target
+        else:
+            print(f"  ! {from_dir or '.'}: unresolved relative link {token!r}")
+    return rewrite_links(html, mapping) if mapping else html
 
-    return re.sub(r"\]\(([^)\s]+)\)", repl, text)
 
-
-def render_markdown(text: str) -> str:
-    """A Markdown page's HTML body, with a GitHub-compatible ``id`` on every heading.
-
-    ``toc`` is what puts the ids there — without it a heading renders bare, so a ``#fragment`` into a page works on GitHub and scrolls nowhere here, which no link check can see from the source alone. Its own slugify collapses a run of separators, so it has to be handed :func:`github_slug` instead or the site would speak a third dialect: ``check_md_links`` validates a fragment against GitHub's slugs, and a link that resolves there has to resolve here.
-    """
-    return md_lib.markdown(
-        text,
-        extensions=["extra", "md_in_html", "toc"],
-        extension_configs={"toc": {"slugify": lambda value, separator: github_slug(value)}},
-    )
+def _md_index_url(rel: str, *, pretty: bool) -> str | None:
+    """The nav chip's link from Markdown page *rel* back to the index, relative; ``None`` on the index itself."""
+    if rel == "index.md":
+        return None
+    url = PurePosixPath(os.path.relpath("index.html", PurePosixPath(rel).parent.as_posix() or ".")).as_posix()
+    return (_strip_index(url) or "./") if pretty else url
 
 
 # A figure-strip marker in a Markdown page: `<!-- mini:figures ./pipeline/report.py -->`
@@ -597,7 +733,7 @@ def _marker_key(token: str, links: LinkResolver, *, from_dir: str) -> str | None
 def _figure_strip_html(strip: FigureStrip, *, from_dir: str, externalizing: bool) -> str:
     """A report's thumbnail strip: each figure a lazy image, themed via ``<picture>``, opening with its PDF.
 
-    Empty for a report with no asset-served figures and no PDF (nothing to show, so no box). The PDF, when the build printed one, is a page-shaped chip at the head of the strip, where it is never scrolled out of view: the strip and the report's nav chip link the same file. Externalizing, URLs use the strip's revision-pinned CDN base — the same assets the report page serves, so the index can never show figures its report doesn't. Localizing they're relative into the copied ``_site/<key>/_assets/``. Each thumbnail is the small copy the export wrote (:func:`mini.reports.write_thumbnails`, a few KB against ~100 KB for the full figure), falling back to the full-size image for a bundle published before thumbnails existed. It reuses the figure's own alt text and the ``width``/``height`` the export stamped: the CSS (``scripts/md.css``) fixes the height, so those only set the aspect ratio, and the row lays out before the images arrive, one theme's file per figure and only as it scrolls into view. Clicking one opens the full-size figure in the lightbox (:func:`~mini.reports.lightbox_chrome`) rather than linking to the PNG: a link navigates away, and the browser paints the figure's transparent background on its white canvas — wrong in dark mode — where the overlay can carry a themed one.
+    Empty for a report with no asset-served figures and no PDF (nothing to show, so no box). The PDF, when the build printed one, is a page-shaped chip at the head of the strip: the strip and the report's nav chip link the same file. Externalizing, URLs use the strip's revision-pinned CDN base — the same assets the report page serves, so the index can never show figures its report doesn't. Localizing they're relative into the copied ``_site/<key>/_assets/``. Each thumbnail is the small copy the export wrote (:func:`mini.reports.write_thumbnails`, a few KB against ~100 KB for the full figure), falling back to the full-size image for a bundle published before thumbnails existed. It reuses the figure's own alt text and the ``width``/``height`` the export stamped: the CSS (``scripts/md.css``) fixes the height, so those only set the aspect ratio, and the rows lay out before the images arrive, one theme's file per figure and only as it scrolls into view. Clicking one opens the full-size figure in the lightbox (:func:`~mini.reports.lightbox_chrome`) rather than linking to the PNG: a link navigates away, and the browser paints the figure's transparent background on its white canvas — wrong in dark mode — where the overlay can carry a themed one.
     """
     import html
 
@@ -610,7 +746,7 @@ def _figure_strip_html(strip: FigureStrip, *, from_dir: str, externalizing: bool
     )
     parts = []
     if strip.pdf:
-        pdf = strip.pdf if externalizing else f"{base}{strip.pdf}"
+        pdf = strip.pdf if externalizing or "://" in strip.pdf else f"{base}{strip.pdf}"
         parts.append(f'<a class="fig-strip-pdf" href="{pdf}" title="Read the report as a PDF">PDF</a>')
     for fig in strip.figures:
         alt, title = html.escape(fig.alt), html.escape(fig.stem)
@@ -656,53 +792,55 @@ def expand_figure_strips(
     return _FIGURES_MARKER.sub(repl, body), shown
 
 
-_MERMAID_FENCE = re.compile(r'<pre><code class="language-mermaid">(.*?)</code></pre>', re.DOTALL)
+def convert_markdown(
+    links: LinkResolver,
+    externalizing: bool,
+    strips: dict[str, FigureStrip] | None = None,
+    memo: PdfMemo | None = None,
+):
+    """Render each Markdown page under ``docs/`` (but ``README.md``) to ``_site/<name>.html``, with its PDF beside it as ``<name>.pdf``.
 
-
-def promote_mermaid(html: str) -> tuple[str, bool]:
-    """Rewrite a ```mermaid fence into the ``<pre class="mermaid">`` the library renders into, and say whether the page has one.
-
-    Python-Markdown renders any fence as a nested ``<pre><code>``, which mermaid walks straight past; the flag then keeps its script off every page that holds no diagram. The escaping the fence applied (``&quot;`` for a node label, ``&amp;`` for a fan-out edge) is left in place — the parser reads the element's text, which the browser has already decoded.
+    A Markdown page goes through ``mini.lit`` like a report (:func:`markdown_page`), then gets what the site adds to a report: resolved links, the nav chip (index, source, PDF), and the PDF printed through *memo* (:class:`PdfMemo`, keyed by the page's docs-relative path, which no report key ends with). The site-only pieces go on top (``docs/md-prose.css`` is the page's already): ``mini:figures`` strips (with the lightbox, on a page that has one) and ``scripts/md.css``. The print leaves the strips out: a thumbnail row is for scanning on screen, and every entry it sits under links its report already.
     """
-    html, count = _MERMAID_FENCE.subn(r'<pre class="mermaid">\1</pre>', html)
-    return html, bool(count)
-
-
-def convert_markdown(links: LinkResolver, externalizing: bool, strips: dict[str, FigureStrip] | None = None):
-    """Convert all .md files in docs/ (except README.md) to .html in _site/."""
     print("Converting Markdown...")
-    skip = {"README.md"}
-    for md_file in sorted(DOCS_DIR.rglob("*.md")):
-        if md_file.name in skip:
-            continue
-        rel = md_file.relative_to(DOCS_DIR).with_suffix(".html")
-        dest = SITE_DIR / rel
+    memo = memo or PdfMemo.open()
+    site_css = MD_SITE_CSS.read_text("utf-8")
+    # The print serves a page alone (its figures are site files, linked absolute), from a
+    # throwaway root beside this empty dir, inside the site, and removed below.
+    serve_from = SITE_DIR / ".md-print"
+    serve_from.mkdir(parents=True, exist_ok=True)
+    for md_file in markdown_pages():
+        rel = md_file.relative_to(DOCS_DIR).as_posix()
+        dest = SITE_DIR / PurePosixPath(rel).with_suffix(".html")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        from_dir = md_file.parent.relative_to(DOCS_DIR).as_posix()
+        from_dir = PurePosixPath(rel).parent.as_posix()
         from_dir = "" if from_dir == "." else from_dir
-        text = _rewrite_md_links(md_file.read_text("utf-8"), links, from_dir=from_dir, pretty=externalizing)
-        body, has_mermaid = promote_mermaid(render_markdown(text))
-        body, has_strip = expand_figure_strips(
-            body, strips or {}, links, from_dir=from_dir, externalizing=externalizing
+        page_html = markdown_page(md_file)
+
+        to_print = printable(
+            Bundle(open_details(_FIGURES_MARKER.sub("", page_html))),
+            links,
+            from_dir=from_dir,
+            key=from_dir,
+            report_css=print_css(md_file),
         )
-        title_match = re.search(r"^#\s+(.+)$", text, re.MULTILINE)
-        title = title_match.group(1).strip() if title_match else md_file.stem
-        root = site_root(dest)
-        html = (
-            "<!DOCTYPE html>\n"
-            '<html lang="en">\n'
-            "<head>\n"
-            '<meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            f"<title>{title}</title>\n"
-            f'{FONTS}\n<link rel="stylesheet" href="{root}md.css">\n'
-            + (MERMAID_SCRIPT if has_mermaid else "")
-            + (lightbox_chrome() if has_strip else "")
-            + "</head>\n"
-            "<body>\n" + body + "\n</body>\n</html>\n"
+        pdf_url = memo.place(rel, to_print, serve_from=serve_from, beside=dest.with_suffix(".pdf"))
+
+        html = _resolve_md_links(page_html, links, from_dir=from_dir, pretty=externalizing)
+        html, has_strip = expand_figure_strips(
+            html, strips or {}, links, from_dir=from_dir, externalizing=externalizing
         )
+        if has_strip:
+            html = set_lightbox(html)
+        html = set_alternate(html, type=PDF_TYPE, href=pdf_url)
+        source_url = f"{links.source_base}docs/{rel}" if links.source_base else None
+        html = set_banner(
+            html, index_url=_md_index_url(rel, pretty=externalizing), source_url=source_url, pdf_url=pdf_url
+        )
+        html = set_report_styles(html, site_css)
         dest.write_text(html, "utf-8")
         print(f"  {md_file.relative_to(WORKSPACE_ROOT)} -> {dest.relative_to(WORKSPACE_ROOT)}")
+    serve_from.rmdir()
 
 
 def add_nojekyll():
@@ -730,10 +868,12 @@ def main():
         store = None
         print("  asset mode: localize (.mini/exports/)")
     links = prepare_dirs_and_resolver()
-    strips = build_reports(links, store, args.externalize)
+    # Only the CI build shelves its prints: a local preview keeps them in .mini/pdfs/.
+    memo = PdfMemo.open(shelf=PrintShelf.open() if args.externalize else None)
+    strips = build_reports(links, store, args.externalize, memo=memo)
     copy_assets()
-    copy_md_stylesheet()
-    convert_markdown(links, args.externalize, strips)
+    convert_markdown(links, args.externalize, strips, memo=memo)
+    save_pdfs(memo)
     add_nojekyll()
     print(f"\nSite written to {SITE_DIR.relative_to(WORKSPACE_ROOT)}/")
 

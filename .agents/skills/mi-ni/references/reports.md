@@ -1,6 +1,6 @@
 # Reports
 
-A report is a literate script (`mini.lit`; `docs/**/*.py` opening with a `# title:` header) that reads an experiment's durable results and renders them for the web. Two parts of making one live in the science skill rather than here: fixing what the report will claim *before* the experiment runs (the preregistration discipline), and the passes any report prose goes through once written. This file covers the rest — publishing the report as a self-contained bundle once results land.
+A report is a literate script (`mini.lit`; `docs/**/*.py` opening with a `# title:` header) that reads an experiment's durable results and renders them for the web. Two parts of making one live in the `science` and `sci-report` skills rather than here: fixing what the report will claim *before* the experiment runs (the preregistration discipline), and the passes any report prose goes through once written. This file covers the rest — publishing the report as a self-contained bundle once results land.
 
 ## Report bundles
 
@@ -49,6 +49,23 @@ if loaded is None:
 curves = loaded  # re-export under a new name; see below
 ```
 
+A report that reads several refs (its own metrics and arrays, an earlier experiment's for comparison) resolves them all in one `get_refs` and pulls the files in one `get_many` — the bucket's per-call latency is a few hundred milliseconds, so one round trip per ref makes the render slow to read as Markdown, which is how a report is mostly consumed:
+
+```py
+def fetch(refs: Sequence[str], into: Path) -> dict[str, Path | None]:
+    """Each ref's published file under *into*, or None before it exists."""
+    store = project_store()
+    have = {r: a for r, a in store.get_refs(refs).items() if a is not None}
+    paths = store.get_many([(a, into / f"{i}-{Path(r).name}") for i, (r, a) in enumerate(have.items())])
+    return dict.fromkeys(refs) | dict(zip(have, paths, strict=True))
+
+with tempfile.TemporaryDirectory() as _tmp:
+    files = fetch([METRICS_REF, ARRAYS_REF, EX223_METRICS_REF], Path(_tmp))
+    loaded = load_results(files)     # typed loaders reading files[REF], so stop() narrowing still works
+```
+
+Pair it with `@memo` on every figure (the `style-py` skill, "Fast renders") and a warm render is about two seconds. Read a large `.npz` with `mini.lit.read_npz`, which decompresses each array on first access, and leave the loaders themselves unmemoized: a ref can move to new data under the same name, which no fingerprint sees.
+
 `stop()` halts execution from that point on: later cells don't run, and later prose renders with the names it can't resolve shown as pending marks. So consume the data only through names defined at or after the guard (its re-export, or stats derived there), never through a name that might still be `None`.
 
 Ref names are stringly typed: the experiment `set_ref`s them and the report `get_ref`s them, so declare them once in `experiment.py` and import them from the report (`from experiment import METRICS_REF` — a literate script puts its own directory first on `sys.path`). Sweep constants the report reiterates (widths, seeds) can ride along in the same import. Namespace refs by experiment (`reports/gpt-sweep/curves`) so experiments with similar names can't collide.
@@ -59,7 +76,7 @@ Quote numbers in prose as computed values (an f-string field like `{best:.2f}`),
 
 ### Publish, then build
 
-Two halves, split by trigger. `./go publish` (authenticated) exports each report to `.mini/exports/<key>/` (the page and its `_assets/`) and mirrors that bundle to the bucket at `exports/<key>/` — the heavy half (it runs the report, which needs the data + a write token). This is a deliberate step, *not* something experiment completion does for you: an experiment publishes its *results* to the store, but the *report* bundle ships only when you run `./go publish`, and the build silently skips a report that was never published (a warning, not an error), so the site just quietly lacks it. Publish once the report renders the results. Publishing also pins the bundle's revision (a publish-tier commit sha) in `docs/publish.lock`; commit that file with your changes, since the site serves each report at its pinned revision, so the publish deploys nothing until the pin lands on main (a PR preview serves the branch's pins meanwhile). The site build prints each report's `report.pdf` beside its page (`./go preview --no-serve <report>` writes it to `_site/<key>/report.pdf`; hand that to the human with `SendUserFile` when a draft is ready to annotate on e-ink), reusing the previous build's file when nothing it prints from has changed.
+Two halves, split by trigger. `./go publish` (authenticated) exports each report to `.mini/exports/<key>/` (the page and its `_assets/`) and mirrors that bundle to the bucket at `exports/<key>/` — the heavy half (it runs the report, which needs the data + a write token). This is a deliberate step, *not* something experiment completion does for you: an experiment publishes its *results* to the store, but the *report* bundle ships only when you run `./go publish`, and the build silently skips a report that was never published (a warning, not an error), so the site just quietly lacks it. Publish once the report renders the results. Publishing also pins the bundle's revision (a publish-tier commit sha) in `docs/publish.lock`; commit that file with your changes, since the site serves each report at its pinned revision, so the publish deploys nothing until the pin lands on main (a PR preview serves the branch's pins meanwhile). The site build prints each report's `report.pdf` beside its page (`./go render <report> -o .mini/prints/<name>.pdf` prints the same page for review, stamped with its commit; hand that to the human with `SendUserFile` when a draft is ready to annotate on e-ink), reusing the previous build's file when nothing it prints from has changed. A PR preview also borrows production's PDF for every report the PR did not touch, so a science PR prints only its own reports; a PR that edits `report.css` or the print tooling reprints them all, once.
 
 Publish when you open or update a PR that touches a report, once you're reasonably happy with it; it needn't be perfect. The PR preview serves the branch's pinned bundle, so publishing (and committing the bumped `publish.lock`) is what lets a reviewer see your change rendered; skip it and the preview shows the *old* report while your diff claims otherwise. Re-run `./go publish` and commit the lock bump on each round of report edits you push. `scripts/build_site.py` (read-only; CI) then *pulls* each synced bundle at its pinned revision, resolves author links against the repo, and inserts one `<base href="…/exports/<key>/">` in the `<head>` so the relative `_assets/…` URLs resolve at the bucket — no per-URL rewriting, no bucket writes. The same HTML opened locally (after `./go preview`, which exports the bundle and reassembles the site) resolves `_assets/…` to the co-located files (offline; real PNGs), because the build *localizes* when there's no bucket. Each report is one independently syncable bundle, served at `<key>/`.
 

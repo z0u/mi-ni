@@ -18,6 +18,7 @@ from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
 from matplotlib.patches import PathPatch
 from matplotlib.path import Path as MplPath
+from matplotlib.typing import HashableList
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -32,6 +33,12 @@ type AxesRow = Sequence[Axes]
 
 type AxesGrid = Sequence[Sequence[Axes]]
 """The axes array from ``plt.subplots(m, n)`` — ``cast`` to it to keep ``axes[i][j]`` typed."""
+
+type Mosaic = list[HashableList[str]]
+"""A ``plt.subplot_mosaic`` layout — ``cast`` a ``list[list[str]]`` to it at the call.
+
+Since ty 0.0.82 a ``list[list[str]]`` no longer matches the recursive ``HashableList`` overloads. Annotating the layout itself would type every element as ``str | HashableList[str]``, so the cast widens it only where it is passed.
+"""
 
 
 @contextmanager
@@ -316,7 +323,7 @@ def smooth_step(
 
     Each riser is a cubic whose control points both sit at its midpoint, level with their respective endpoints. That gives horizontal tangents at every sample, long flat shoulders, and the steepest slope at the crossover — twice the straight-line slope — so the curve reads as flowing while each value still gets a moment of rest. Because the control points never leave the [y_i, y_{i+1}] band, the curve is monotone between samples: no spline overshoot. By default each riser spans the whole gap between samples; *ramp* < 1 narrows it to that fraction of the gap, inserting flat plateaus like a classic step plot. Compare ``ax.step``, whose vertical risers carry no rate information and pile up exactly on top of each other where two series agree.
 
-    Use it for point measurements on a regular ordinal axis — character positions, epochs, layer depths — where a straight line between samples would wrongly suggest the value passes through the intermediate values. *x* must be evenly spaced.
+    Use it for point measurements along a sequence — token or character positions — where a straight line between samples would wrongly suggest the value passes through the intermediate values. *x* must be evenly spaced. Keep it to the token axis: on any other axis (training steps, layer depths, slices, conditions), join the points with straight segments or leave them as markers, so a smooth step always means a sequence.
 
     *ramp* may be a scalar or one value per riser (length ``len(x) - 1``), so individual transitions flatten or square off independently: 1 is a pure ramp with no rest, 0 is a vertical step. Use a per-riser ramp when neighbours differ in kind — draw the jump across a run of unsampled positions as a smooth slide (→1) while keeping genuine neighbours as discrete plateaus (< 1). Any two adjacent ramps must sum to ≤ 2, which holds for values in [0, 1].
 

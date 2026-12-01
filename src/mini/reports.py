@@ -25,6 +25,7 @@ import re
 import types
 import unicodedata
 from dataclasses import dataclass, field
+from functools import cache
 from html import escape as html_escape, unescape as html_unescape
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -36,6 +37,7 @@ __all__ = [
     "export_key",
     "export_dir",
     "input_dir",
+    "baked_sources",
     "inputs_touched_at",
     "is_stale",
     "PUBLISH_LOCK",
@@ -67,6 +69,10 @@ __all__ = [
     "rewrite_links",
     "github_slug",
     "insert_base",
+    "report_styles",
+    "report_glossary",
+    "mark_verdicts",
+    "VERDICTS",
     "set_report_styles",
     "set_banner",
     "set_provenance",
@@ -119,10 +125,11 @@ class Publisher:
     strict: bool = True
     # Whether the returned URL carries a ``?v=<content hash>``. A stable filename is the
     # point of the naming scheme, but it means an edited figure keeps its URL, so a
-    # browser goes on showing the copy it already has (the live server sends no
-    # ``Cache-Control``, leaving the freshness heuristic to guess, and it guesses stale).
-    # Stamping the hash makes changed bytes a new URL and unchanged bytes the same one —
-    # so the cache still does its job between edits. Off for an export: a published
+    # browser may go on showing the copy it already has. The live server now sends
+    # ``Cache-Control: no-store``, so this is belt and braces there; it still covers a
+    # page saved or proxied somewhere that header doesn't reach. Stamping the hash makes
+    # changed bytes a new URL and unchanged bytes the same one — so the cache still does
+    # its job between edits. Off for an export: a published
     # bundle already gets a fresh URL per revision (the ``<base href>`` carries the
     # commit sha), and a query string there would only churn the HTML.
     versioned: bool = False
@@ -218,7 +225,7 @@ def input_dir(report: str | Path) -> Path | None:
 
     The mirror of :func:`export_dir`: that names what a report writes, this names what it reads from the repo. A report that owns a directory (``docs/ex-2.1.8/report.py``) reads the files beside it — the ``experiment.py`` defining its tasks, a ``dopesheet.csv``, whatever else the author put there — so an edit to any of them dates the report's bundle exactly as an edit to the script does. Callers that only watch the ``.py`` see a report re-run against new results and report itself unchanged.
 
-    Scoped to the directory rather than a parsed import graph because the directory *is* the convention here (:func:`export_key` already derives a report's identity from it), and it stays right without anyone maintaining it. It's deliberately the loose end of the two: a shared module under ``src/`` is an input too, and nothing local can see that — the bundle's ``PROVENANCE_ASSET`` sidecar is where that question gets answered, at the cost of store access.
+    Scoped to the directory rather than a parsed import graph because the directory *is* the convention here (:func:`export_key` already derives a report's identity from it), and it stays right without anyone maintaining it. It's deliberately the loose end of the two: a shared module under ``src/`` is an input too. :func:`baked_sources` covers the part of that every bundle embeds verbatim; for the rest — a figure helper the script imports — the bundle's ``PROVENANCE_ASSET`` sidecar is where the question gets answered, at the cost of store access.
 
     ``None`` for a report living directly in ``docs/`` (``docs/overview.py``): the docs root is shared site space — ``publish.lock``, ``index.md``, ``report.css`` — not one report's inputs, and reading it as such would date every root-level report on every publish.
     """
@@ -227,15 +234,52 @@ def input_dir(report: str | Path) -> Path | None:
     return parent if parent != docs and docs in parent.parents else None
 
 
+# The report tooling's own page-shaping sources, as paths relative to the installed
+# ``mini`` package. Every bundle carries their *contents* — ``mini.lit``'s shell and the
+# markup ``set_provenance`` and ``set_lightbox`` inject — so an edit to one dates every
+# exported page. Named rather than traced from imports: the import graph is the general
+# problem the mtime heuristic exists to avoid, and these three are where the baked
+# strings live. ``lit/serve.py``, ``lit/caching.py`` and ``lit/npz.py`` are deliberately
+# out: they shape how a page is built or served, not what ends up in it.
+_BAKED_MODULES = ("reports.py", "lit/page.py", "lit/render.py")
+
+# Packages whose stylesheets are baked. Globbed rather than listed because the list
+# drifts: the CSS consolidation added four files beside ``lit.css``, and a hand-kept
+# roster would have missed them. Every ``.css`` under these two exists to be inlined
+# into a page — ``mini``'s into the ``<head>``, ``subline``'s into each SVG it draws —
+# so the glob is precise as well as self-maintaining.
+_BAKED_CSS_PACKAGES = ("mini", "subline")
+
+
+def baked_sources() -> list[Path]:
+    """The files whose contents every exported bundle carries verbatim.
+
+    A report's bundle is not built from the report alone: ``mini.lit`` inlines its stylesheets and wraps the document in a page shell, :func:`set_provenance` and :func:`set_lightbox` inject their own CSS and script, and every subline SVG embeds ``subline``'s theme. Edit any of those and the exported page is out of date while the report and its inputs sit still — which is what :func:`inputs_touched_at` folds these into.
+
+    Resolved against the installed packages (``mini``'s own directory, ``subline``'s via its spec) rather than the report's project root, since that is where the baked bytes actually come from. A package that isn't installed contributes nothing; a missing file is skipped by the caller.
+    """
+    from importlib.util import find_spec
+
+    pkg = Path(__file__).resolve().parent  # the installed `mini` package
+    paths = [pkg / m for m in _BAKED_MODULES]
+    for name in _BAKED_CSS_PACKAGES:
+        spec = find_spec(name)
+        if spec and spec.origin:
+            paths += sorted(Path(spec.origin).resolve().parent.rglob("*.css"))
+    return paths
+
+
 def inputs_touched_at(report: str | Path) -> float:
     """The mtime of the most recently edited thing *report* is built from.
 
-    The script, plus everything in its input directory (:func:`input_dir`) — an experiment definition, a dopesheet — since editing one of those dates any render of the report exactly as editing the script does. Directories are stamped too, so deleting an input registers (a delete bumps the parent's mtime while touching no surviving file).
+    Three sets. The script; everything in its input directory (:func:`input_dir`) — an experiment definition, a dopesheet — since editing one of those dates any render of the report exactly as editing the script does; and the report tooling's own baked sources (:func:`baked_sources`), whose contents the exported page carries verbatim. Directories are stamped too, so deleting an input registers (a delete bumps the parent's mtime while touching no surviving file).
+
+    The baked set is the broadest of the three, so it dates *every* bundle at once — a stylesheet edit re-exports the whole of ``docs/`` on the next bare ``./go preview``. That's the intended trade: the check only gates the preview path (publishing always re-exports), so over-reporting costs one local re-export, which is loud and self-correcting, while under-reporting shows a stale page and calls it a success.
 
     Skips ``__pycache__`` and dotfiles: importing ``experiment.py`` rewrites its bytecode, which would otherwise read as an edit and re-render the report every time something imported it. The *first* such import still registers, since creating ``__pycache__/`` stamps the directory holding it — one spurious re-render per fresh checkout, which is the price of noticing deletes at all.
     """
     script = Path(report).resolve()
-    paths = [script]
+    paths = [script, *baked_sources()]
     if d := input_dir(script):
         junk = (".", "__pycache__")
         paths += [d, *(p for p in d.rglob("*") if not any(s.startswith(junk) for s in p.relative_to(d).parts))]
@@ -243,12 +287,16 @@ def inputs_touched_at(report: str | Path) -> float:
 
 
 def is_stale(report: str | Path, output: Path) -> bool:
-    """Whether *output* is missing or older than anything *report* is built from (:func:`inputs_touched_at`).
+    """Whether *output* is missing, older than anything *report* is built from (:func:`inputs_touched_at`), or a page from before ``mini.lit``.
 
-    A cheap mtime heuristic for the bundle's ``index.html`` (``./go preview --stale-only``, the default). It misses edits to imported ``src/`` modules and to the stored results a report reads, so callers offer a ``--force`` that skips the check.
+    A cheap mtime heuristic for the bundle's ``index.html`` (``./go preview --stale-only``, the default). It still misses edits to a figure helper the script imports (``mini.vis``) and to the stored results a report reads, so callers offer a ``--force`` that skips the check. A bundle an earlier exporter wrote is stale whatever its mtime: the site build prints from ``main.lit``, which such a page does not have.
     """
+    from mini.lit.page import is_lit_page
+
     out = Path(output)
-    return not out.exists() or out.stat().st_mtime < inputs_touched_at(report)
+    if not out.exists() or out.stat().st_mtime < inputs_touched_at(report):
+        return True
+    return not is_lit_page(out.read_text("utf-8"))
 
 
 # The pin manifest: export key → the publish-tier commit sha its bundle was last
@@ -774,28 +822,17 @@ def _after_body_open(html: str, snippet: str) -> str:
 # figure is the page's own background in either scheme, which is what a figure PNG's
 # transparent background needs to read correctly. Opening the file in a tab instead would
 # paint it on the browser's white canvas, wrong in dark mode; this is the reason the
-# index strip had no link to the full-size image until now.
-_LIGHTBOX_CSS = """
-[data-mini-zoom]{cursor:zoom-in}
-dialog.mini-lightbox{border:0;padding:0;margin:auto;max-width:96vw;max-height:96vh;
-  background:Canvas;color:CanvasText;border-radius:.5rem;box-shadow:0 1rem 3rem rgb(0 0 0/.45)}
-dialog.mini-lightbox::backdrop{background:rgb(0 0 0/.62);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
-dialog.mini-lightbox img{display:block;margin:0 auto;max-width:96vw;max-height:84vh;width:auto;height:auto;
-  transition:filter .18s ease-out,opacity .18s ease-out,width .18s ease-out}
-dialog.mini-lightbox img.mini-lightbox-loading{filter:blur(4px) grayscale(.35);opacity:.55}
-@media (prefers-reduced-motion:reduce){dialog.mini-lightbox img{transition:none}}
-dialog.mini-lightbox figcaption{margin:0;padding:.5rem .75rem;max-width:70ch;
-  font:italic .8125rem/1.5 system-ui,sans-serif;color:color-mix(in srgb,CanvasText 70%,transparent)}
-.mini-lightbox-close{position:absolute;top:.35rem;right:.35rem;width:1.9rem;height:1.9rem;
-  font:1.25rem/1 system-ui,sans-serif;cursor:pointer;color:CanvasText;border-radius:50%;
-  background:color-mix(in srgb,Canvas 70%,transparent);
-  border:1px solid color-mix(in srgb,CanvasText 20%,transparent)}
-@media print{dialog.mini-lightbox{display:none}}
-"""
+# index strip had no link to the full-size image until now. Read at first use rather than at
+# import (like the chip sheet below), so importing this module, which `mini.vis` does, reads
+# no files: a worker whose image lacked them would otherwise fail at setup.
+@cache
+def _lightbox_css() -> str:
+    return Path(__file__).with_name("lightbox.css").read_text()
+
 
 # A ``<dialog>`` opened with ``showModal`` renders in the browser's *top layer*, above
-# every stacking context on the page — which is why the overlay needs none of the
-# z-index arithmetic the nav and provenance chips do.
+# every stacking context on the page — so the overlay needs no z-index of its own, and
+# a closed one is ``display:none``, which keeps it out of the page's flexbox.
 # It also brings Escape-to-close, the focus trap, and inertness of the page behind it for
 # free. Listeners are delegated from ``document``, so figures added after this script
 # runs are covered without re-binding.
@@ -906,9 +943,9 @@ _LIGHTBOX_JS = r"""
 def lightbox_chrome() -> str:
     """The ``<style>`` and ``<script>`` that make a :data:`ZOOM_ATTR` figure open full-size in an overlay.
 
-    One snippet, inlined by both page builders — the report pages through :func:`set_lightbox`, the Markdown pages by ``scripts/build_site.py`` — rather than a file the site links, because externalize mode puts a ``<base href>`` at the bucket that would repoint a relative stylesheet URL, and because the two would otherwise drift apart.
+    One snippet, inlined into a page by :func:`set_lightbox` (a report's figures, and a Markdown page's figure strips) rather than a file the site links, because externalize mode puts a ``<base href>`` at the bucket that would repoint a relative stylesheet URL.
     """
-    return f"<style>{_LIGHTBOX_CSS.strip()}</style>\n<script>{_LIGHTBOX_JS.strip()}</script>"
+    return f"<style>{_lightbox_css().strip()}</style>\n<script>{_LIGHTBOX_JS.strip()}</script>"
 
 
 def set_lightbox(html: str) -> str:
@@ -921,10 +958,84 @@ def set_lightbox(html: str) -> str:
     return re.sub(r"(</head>)", lambda m: f"    {lightbox_chrome()}\n{m.group(1)}", html, count=1)
 
 
+# A verdict admonition's title, lower-cased, to the glyph its badge carries. A tick, a
+# cross and a tilde read in ink, where the admonition's colour is gone; the word rides
+# beside the glyph, so the badge says what the callout says. "Decided" closes a selection
+# rule (an S section), which picks among options and has nothing to pass or miss.
+VERDICTS = {"pass": "\u2713", "miss": "\u2717", "partial": "~", "unresolved": "?", "decided": "\u2192"}
+
+_HEADING_RE = re.compile(r"<h([23])\b[^>]*>.*?</h\1>", re.DOTALL)
+_VERDICT_RE = re.compile(r'<div class="admonition(?: [\w-]+)*">\s*<p class="admonition-title">([^<]*)</p>', re.DOTALL)
+_BADGE_RE = re.compile(r' ?<mark class="verdict[^"]*">.*?</mark>')
+_WORDS_RE = re.compile(r'^<span class="heading-words">(.*)</span>$', re.DOTALL)
+
+
+def mark_verdicts(html: str) -> str:
+    """Badge each hypothesis heading with the verdict its section reaches, so a reader meets the outcome with the question.
+
+    A preregistered report ends each hypothesis section with a verdict admonition (``/// admonition | Pass``; the title is one of :data:`VERDICTS`), a page of prose, figures and tables below the heading, so a reader on their way through cannot see the outcome when they meet the question. This finds each such admonition and writes a ``<mark class="verdict pass">`` at the end of the nearest heading above it (an ``h2`` or ``h3``, whichever is closer), the heading's own words wrapped in a ``<span class="heading-words">`` so the stylesheet can lay the two out as a row, carrying the admonition's own title, so the badge and the callout cannot disagree; when one heading has several, the last wins. Done here, on the rendered page, rather than by the report: the heading is emitted before its section's results are computed, and a rewrite at page-build time reaches reports exported before the badge existed. Idempotent, so the build may apply it to a page a render already badged. The badge's styling is ``docs/report.css``'s.
+    """
+    marks: dict[int, str] = {}  # heading match start → badge
+    headings = list(_HEADING_RE.finditer(html))
+    for m in _VERDICT_RE.finditer(html):
+        title = html_unescape(m.group(1)).strip()
+        glyph = VERDICTS.get(title.lower())
+        if glyph is None:
+            continue
+        above = [h for h in headings if h.start() < m.start()]
+        if not above:
+            continue
+        marks[above[-1].start()] = f'<mark class="verdict {title.lower()}">{glyph} {html_escape(title)}</mark>'
+    if not marks:
+        return html
+    out, pos = [], 0
+    for h in headings:
+        badge = marks.get(h.start())
+        if badge is None:
+            continue
+        text = _BADGE_RE.sub("", h.group(0))
+        open_end, close = text.index(">") + 1, text.rindex("</h")
+        words = text[open_end:close]
+        if (w := _WORDS_RE.match(words)) is not None:  # badged already: rewrap
+            words = w.group(1)
+        # The words (and the permalink anchor) in one span, so the heading can be a flex row
+        # of two items, the words and the badge, and the words wrap as one block of text.
+        out.append(
+            html[pos : h.start()]
+            + text[:open_end]
+            + f'<span class="heading-words">{words}</span> {badge}'
+            + text[close:]
+        )
+        pos = h.end()
+    out.append(html[pos:])
+    return "".join(out)
+
+
+def report_styles(doc: Path | str) -> str:
+    """The shared report stylesheet for *doc*'s project — ``docs/report.css`` beside the report tree — or ``""`` when there is none; for a Markdown page, its prose sheet ``docs/md-prose.css`` after it.
+
+    One lookup for everything that renders a report (``mini.lit`` for a render, the live server and the export; the site build re-inlines the current source on top), so a report page carries the same sheet however it was made.
+    """
+    docs = _shared_docs(doc)
+    sheets = [docs / "report.css", *([docs / "md-prose.css"] if Path(doc).suffix == ".md" else [])]
+    return "\n".join(css.read_text("utf-8") for css in sheets if css.exists())
+
+
+def report_glossary(doc: Path | str) -> Path:
+    """Where *doc*'s project keeps its shared glossary, ``docs/glossary.md`` beside ``report.css`` (read by :func:`mini.lit.notes.load_glossary`, which takes a missing file as an empty glossary)."""
+    return _shared_docs(doc) / "glossary.md"
+
+
+def _shared_docs(doc: Path | str) -> Path:
+    """The ``docs/`` holding the shared report sheets and glossary for *doc*: its own project's, or, for a page outside any project with one (a draft in a scratch or shared folder, rendered by ``./go render``), the project it is rendered from (the working directory), so the draft prints as the reports do."""
+    docs = _project_root(Path(doc)) / "docs"
+    return docs if docs.is_dir() else _project_root(Path.cwd()) / "docs"
+
+
 def set_report_styles(html: str, css: str) -> str:
     """Inline the shared report stylesheet (*css*) as the last thing in ``<head>``.
 
-    The reports carry the same sheet two ways. The exporter bakes it into each bundle (so it ships in the raw bundle and the PDF print sees it); this re-inlines the *current* source at build time, landing after that baked copy — so editing ``docs/report.css`` restyles every published report with no re-export. It's inlined, not ``<link>``ed, because externalize mode inserts a ``<base href>`` at the bucket that would repoint a relative stylesheet URL (and inlining works offline too). A no-op on a page with no ``</head>`` to match, or when *css* is empty. Apply it last, so report rules win any specificity tie.
+    The reports carry the same sheet two ways. ``mini.lit`` inlines it into every page it renders (:func:`report_styles`), so it shows live under the server and ships in the exported bundle; the site build re-inlines the *current* source, landing after that baked copy — so editing ``docs/report.css`` restyles every published report with no re-export. It's inlined, not ``<link>``ed, because externalize mode inserts a ``<base href>`` at the bucket that would repoint a relative stylesheet URL (and inlining works offline too). A no-op on a page with no ``</head>`` to match, or when *css* is empty. Apply it last, so report rules win any specificity tie.
     """
     if not css.strip():
         return html
@@ -932,28 +1043,33 @@ def set_report_styles(html: str, css: str) -> str:
     return re.sub(r"(</head>)", lambda m: f"    {style}\n{m.group(1)}", html, count=1)
 
 
-# Our nav is *absolutely* positioned, not in normal flow, so it scrolls away with the
-# document (it settles at the top of the page as a header rather than shadowing the
-# content the whole way down). Pinned top-left; the content column gets matching top
-# padding (:data:`_BANNER_CLEARANCE`) so the report's title isn't tucked under it. ``Canvas``/``CanvasText`` are the UA's
-# theme-aware system colors (the export declares ``color-scheme``, so they track the
-# device theme); a blurred translucent backdrop keeps it legible where it does overlap.
-_BANNER_STYLE = (
-    "position:absolute;top:.5rem;left:.5rem;z-index:2147483647;"
-    "display:flex;gap:.75rem;align-items:center;"
-    "padding:.3rem .65rem;font-size:.8125rem;line-height:1.4;"
-    "font-family:system-ui,sans-serif;border-radius:.375rem;"
-    "background:color-mix(in srgb, Canvas 80%, transparent);"
-    "border:1px solid color-mix(in srgb, CanvasText 18%, transparent);"
-    "-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);"
-)
-_BANNER_LINK = "color:inherit;text-decoration:underline"
+# Both injected chips sit in the document's normal flow. The page is a vertical flexbox
+# (``body``, in mini.lit's sheet), so ``order`` is all it takes to put the nav above the
+# content column and the provenance footer below it, whichever order they were injected
+# in — each lands at the head of the body. Nothing overlaps the report any more, so
+# neither needs a z-index, clearance under it, or a blurred backdrop.
+#
+# They're styled by a rule rather than a ``style`` attribute, so that hiding them in
+# print is a matter of one more rule: an attribute style outranks every stylesheet, and
+# would have kept a ``display`` of its own through the print rules below.
+#
+# A chip lines up with the reading column, on the measure and gutter the content uses
+# (mini.lit's sheet defines both; the fallbacks cover a page rendered without it). No box
+# around either one — in flow they're page furniture, and a bordered strip the width of
+# the column reads as an empty field. ``CanvasText`` is the UA's theme-aware text color
+# (the export declares ``color-scheme``, so it tracks the device theme), which is what
+# keeps the provenance rule legible in either scheme.
+@cache
+def _chip_css() -> str:
+    return Path(__file__).with_name("chips.css").read_text()
 
-# The nav is out of flow, so it reserves no space; without this the report's first line
-# (its title) would sit under it at the top of the page. A little top padding on the
-# content column (``main.lit``, a literate script's page) drops the whole report clear
-# of the chip.
-_BANNER_CLEARANCE = "main.lit{padding-top:3rem}"
+
+def _with_chip_styles(html: str) -> str:
+    """*html* with :func:`_chip_css` inlined at the end of ``<head>`` — once, however many chips are injected."""
+    if "data-mini-chip-css" in html:
+        return html
+    style = f"<style data-mini-chip-css>{_chip_css().strip()}</style>"
+    return re.sub(r"(</head>)", lambda m: f"    {style}\n{m.group(1)}", html, count=1)
 
 
 # The same document in another format, declared in the ``<head>`` so a reader (a crawler, an
@@ -989,46 +1105,18 @@ def alternates(html: str) -> dict[str, str]:
 def set_banner(
     html: str, *, index_url: str | None = None, source_url: str | None = None, pdf_url: str | None = None
 ) -> str:
-    """Give a published report a floating nav — back to the index, out to the source, and the PDF.
+    """Give a published report a nav — back to the index, out to the source, and the PDF.
 
-    A small chip (``← Index`` · ``Source`` · ``PDF``) pinned top-left. It's absolutely positioned and scrolls away with the page; the content column is padded down so the title clears it. A link is omitted when its URL is ``None``; a no-op if none is given. The chip is hidden in print, so the PDF never links to itself.
+    A small chip (``← Index`` · ``Source`` · ``PDF``) at the head of the page, in normal flow above the content column and lined up with it, so it scrolls away as the reader moves down. A link is omitted when its URL is ``None``; a no-op if none is given. The chip is hidden in print, so the PDF never links to itself.
     """
     if index_url is None and source_url is None and pdf_url is None:
         return html
 
-    def link(href: str, label: str) -> str:
-        return f'<a href="{href}" style="{_BANNER_LINK}">{label}</a>'
-
     entries = ((index_url, "&larr; Index"), (source_url, "Source"), (pdf_url, "PDF"))
-    links = [link(url, label) for url, label in entries if url]
-    bar = f'<nav data-mini-banner style="{_BANNER_STYLE}">{"".join(links)}</nav>'
-
-    html = re.sub(
-        r"(</head>)",
-        lambda m: (
-            f"    <style>{_BANNER_CLEARANCE}\n    @media print{{[data-mini-banner]{{display:none}}}}</style>\n{m.group(1)}"
-        ),
-        html,
-        count=1,
-    )
+    links = [f'<a href="{url}">{label}</a>' for url, label in entries if url]
+    bar = f"<nav data-mini-banner>{''.join(links)}</nav>"
+    html = _with_chip_styles(html)
     return _after_body_open(html, bar)
-
-
-# The provenance chip mirrors the nav's mechanics (absolute, UA system colors, blurred
-# backdrop) but sits bottom-left and folds away behind a
-# ``<details>`` — provenance should be *findable*, not competing with the report's
-# content. Absolute (not fixed) so it too scrolls with the page, coming to rest at the
-# foot of the report; the content column's own bottom padding keeps text clear of it.
-_PROVENANCE_STYLE = (
-    "position:absolute;bottom:.5rem;left:.5rem;z-index:2147483647;"
-    "max-width:min(30rem,90vw);"
-    "padding:.3rem .65rem;font-size:.75rem;line-height:1.5;"
-    "font-family:system-ui,sans-serif;border-radius:.375rem;"
-    "background:color-mix(in srgb, Canvas 85%, transparent);"
-    "border:1px solid color-mix(in srgb, CanvasText 18%, transparent);"
-    "-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);"
-)
-_PROVENANCE_DIM = "color:color-mix(in srgb, CanvasText 60%, transparent)"
 
 
 def _provenance_entries(refs: dict[str, dict[str, Any] | None]) -> list[dict[str, Any]]:
@@ -1048,7 +1136,7 @@ def _provenance_entries(refs: dict[str, dict[str, Any] | None]) -> list[dict[str
 def set_provenance(html: str, refs: dict[str, dict[str, Any] | None]) -> str:
     """Give a published report a folded data-provenance footer.
 
-    *refs* is the bundle's provenance sidecar content (ref name → the producer stamped at ``set_ref`` time). Each producing experiment gets one line — name, code state, run date — with the resolved ref names beneath it, inside a ``<details>`` chip pinned bottom-left (scrolling to rest at the foot of the report). A report whose refs carry no producer (or that read no refs at all) is left untouched. Content is derived only from the store's refs, so re-exporting unchanged data injects the same footer.
+    *refs* is the bundle's provenance sidecar content (ref name → the producer stamped at ``set_ref`` time). Each producing experiment gets one line — name, code state, run date, the GPU models it ran on — with the resolved ref names beneath it, inside a ``<details>`` chip at the foot of the page, below the content column and lined up with it. A report whose refs carry no producer (or that read no refs at all) is left untouched. Content is derived only from the store's refs, so re-exporting unchanged data injects the same footer.
     """
     entries = _provenance_entries(refs)
     if not entries:
@@ -1061,19 +1149,13 @@ def set_provenance(html: str, refs: dict[str, dict[str, Any] | None]) -> str:
             bits.append(f"<code>{code}</code>{' (dirty)' if e.get('git_dirty') else ''}")
         if run_at := e.get("run_at"):
             bits.append(f"run {str(run_at)[:10]}")
-        via = f'<div style="{_PROVENANCE_DIM}">via {", ".join(e["refs"])}</div>'
+        if gpus := e.get("gpus"):
+            bits.append(f"on {', '.join(gpus)}")
+        via = f"<div>via {', '.join(e['refs'])}</div>"
         return f"<div>{' · '.join(bits)}{via}</div>"
 
     chip = (
-        f'<details data-mini-provenance style="{_PROVENANCE_STYLE}">'
-        f'<summary style="cursor:pointer;{_PROVENANCE_DIM}">Data provenance</summary>'
-        f"{''.join(line(e) for e in entries)}"
-        "</details>"
+        f"<details data-mini-provenance><summary>Data provenance</summary>{''.join(line(e) for e in entries)}</details>"
     )
-    html = re.sub(
-        r"(</head>)",
-        lambda m: f"    <style>@media print{{[data-mini-provenance]{{display:none}}}}</style>\n{m.group(1)}",
-        html,
-        count=1,
-    )
+    html = _with_chip_styles(html)
     return _after_body_open(html, chip)

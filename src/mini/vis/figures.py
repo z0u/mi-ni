@@ -14,6 +14,7 @@ The relative reference is the point: the *same* HTML works every way it's read. 
 from __future__ import annotations
 
 import logging
+import re
 from functools import wraps
 from textwrap import dedent
 from typing import Callable, ParamSpec, TypeVar, overload
@@ -158,6 +159,8 @@ def figure_html(
 
     The shared seam behind themed figures, subline strips, and captioned tables: it only assembles the element, staying agnostic about how *body* was produced and how it is styled (that is left to CSS or the caller). *caption* is Markdown, rendered here (:func:`_render_caption`) so the fragment stands on its own wherever it is shown; an HTML fragment passes through unchanged.
 
+    A :func:`themed` figure is already a ``<figure>``, so wrap it here only to make sub-figures — several themed figures under one caption (``figure_html(a + b, caption=...)``, which the stylesheet lays side by side). A single themed figure's caption goes to :func:`themed` itself; wrapping one here nests a figure in a figure for nothing.
+
     *aria_label* gives the figure an accessible name for when the body is a group of marks that reads as one picture with no text of its own — e.g. a strip of inline SVGs. It is a plain ``aria-label`` (not ``role="img"``): a figure takes its name from the label without becoming atomic, so any sub-figures and their captions stay navigable. (``role="img"`` would make the subtree presentational and hide them — the reason to avoid it for a captioned group.)
     """
     import html
@@ -174,6 +177,31 @@ def figure_html(
     return f"<figure{attrs}>{body}{figcaption}</figure>"
 
 
+_STYLE_BLOCK = re.compile(r"<style\b[^>]*>.*?</style>", re.S)
+
+
+def _collapse_repeated_styles(markup: str) -> str:
+    """Drop each ``<style>`` block that an identical one earlier in *markup* already covers.
+
+    A strip is several SVGs from one generator, so each arrives carrying the same theme.
+    Inside an HTML page an inline SVG's ``<style>`` is not scoped to its own SVG — it
+    joins the document's stylesheets and reaches every element on the page — so the
+    copies after the first change nothing and only add bytes (about 1 KB each; a
+    four-subline strip carries four). The first copy stays, which is what keeps the
+    externalized sidecar self-contained. Blocks that differ are all kept: a caller that
+    themes two SVGs apart means it.
+    """
+    seen: set[str] = set()
+
+    def keep(m: re.Match[str]) -> str:
+        if m[0] in seen:
+            return ""
+        seen.add(m[0])
+        return m[0]
+
+    return _STYLE_BLOCK.sub(keep, markup)
+
+
 def svg_figure(
     body: str | Sequence[str],
     *,
@@ -185,9 +213,9 @@ def svg_figure(
 ) -> str:
     """A figure whose body is inline SVG (a subline strip, a swatch table), externalized the way :func:`themed` externalizes a plot.
 
-    *body* is one SVG string or several, shown in order inside one ``<figure>``. The markup stays inline in the page, where the stylesheet themes it, and the same fragment is written to ``_assets/<name>.html`` through the report's :class:`~mini.reports.Publisher` (or *publish*) so that the Markdown rendition can link it instead of carrying the path data (:func:`~mini.reports.link_externalized`). *alt_text* is the figure's accessible name and that link's text. With no publisher, the figure is returned as it is.
+    *body* is one SVG string or several, shown in order inside one ``<figure>``; a ``<style>`` block repeated across them is kept once (:func:`_collapse_repeated_styles`). The markup stays inline in the page, where the stylesheet themes it, and the same fragment is written to ``_assets/<name>.html`` through the report's :class:`~mini.reports.Publisher` (or *publish*) so that the Markdown rendition can link it instead of carrying the path data (:func:`~mini.reports.link_externalized`). *alt_text* is the figure's accessible name and that link's text. With no publisher, the figure is returned as it is.
     """
-    strip = body if isinstance(body, str) else "".join(body)
+    strip = _collapse_repeated_styles(body if isinstance(body, str) else "".join(body))
     figure = figure_html(strip, caption=caption, aria_label=alt_text, class_=class_)
     return externalize_html(figure, name=name, publish=publish if publish is not None else current_publisher())
 
@@ -213,7 +241,6 @@ def themed_figure_html(
     Each ``<img>`` carries explicit ``width``/``height`` attributes: the figure's *physical* size (PNG pixels × 96 CSS px/in ÷ save dpi), not its pixel count. Without them the browser displays 1 image px per CSS px, so the render dpi would leak into layout — a 192 dpi figure would paint at twice its figsize, and text sized to match the page would not. Pinning the CSS size makes the extra pixels crispness on high-dpr screens instead of extra inches, and lets the browser reserve the right space before the image loads.
     """
     import base64
-    import hashlib
     import html
     from io import BytesIO
 
@@ -271,70 +298,13 @@ def themed_figure_html(
         else "max-width: 100%; height: auto;"
     )
     escaped_style = html.escape(style)
-    # Derived from the asset name (not random) so re-exporting an unchanged report
-    # produces byte-identical HTML — a random suffix here would churn the report on
-    # every run even though the figures themselves are unchanged.
-    class_suffix = hashlib.sha256(asset_name.encode()).hexdigest()[:12]
-    figure_class = f"mini-themed-figure-{class_suffix}"
-    no_explicit_theme_selector = (
-        'body:not([data-theme="dark"]):not([data-theme="light"])'
-        ":not(.dark):not(.dark-theme):not(.light):not(.light-theme)"
-    )
-    css = dedent(f"""
-        <style>
-        .{figure_class} {{
-            .mini-themed-img-dark {{
-                display: none;
-            }}
-
-            .mini-themed-img-light {{
-                display: block;
-            }}
-        }}
-
-        body[data-theme='dark'],
-        body.dark,
-        body.dark-theme {{
-            .{figure_class} {{
-                .mini-themed-img-dark {{
-                    display: block;
-                }}
-
-                .mini-themed-img-light {{
-                    display: none;
-                }}
-            }}
-        }}
-
-        @media (prefers-color-scheme: dark) {{
-            {no_explicit_theme_selector} {{
-                .{figure_class} {{
-                    .mini-themed-img-dark {{
-                        display: block;
-                    }}
-
-                    .mini-themed-img-light {{
-                        display: none;
-                    }}
-                }}
-            }}
-        }}
-
-        .{figure_class} > figcaption {{
-            margin-top: 0.6em;
-            font-size: 0.9em;
-            font-style: italic;
-            opacity: 0.75;
-            text-wrap: balance;
-        }}
-        </style>
-        """)
+    # One stable class: the light/dark switch and the caption are rules in mini.lit's
+    # sheet (lit.css), which every page that shows a figure carries.
+    figure_class = "mini-themed-figure"
     light_w, light_h = _css_size(light_png)
     dark_w, dark_h = _css_size(dark_png)
     imgs = dedent(f"""
         <img class="mini-themed-img-light" src="{light_uri}" alt="{escaped_alt}" width="{light_w}" height="{light_h}" style="{escaped_style}" data-asset-name="{escaped_name}" />
         <img class="mini-themed-img-dark" src="{dark_uri}" alt="{escaped_alt}" width="{dark_w}" height="{dark_h}" style="{escaped_style}" data-asset-name="{escaped_name}" />
         """)
-    figure = figure_html(imgs, caption=caption, class_=figure_class)
-
-    return f"{css}{figure}"
+    return figure_html(imgs, caption=caption, class_=figure_class)

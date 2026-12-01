@@ -33,13 +33,63 @@ Math expressions are OK; slight preference for plain Unicode because it's easier
 r"""
 Main content with an inline footnote,[^note] and so on.
 
-[^note]: Renders at the end of the document. Footnote numbers restart per document.
+[^note]: Shows beside its marker: in the margin on a wide screen and in the PDF, on hover on a narrow one. Footnote numbers restart per document.
 
 /// details | Title
 Some backstory.
 ///
 """
 ```
+
+A figure in prose is an image, or any block such as a table, followed by a `caption` block. It wraps the block in a `<figure>` with the caption under it, the same element `figure_html` builds. An image named by a path beside the script (or an absolute one) is copied into the bundle's `_assets/`, so a static diagram needs no code:
+
+```md
+![A training batch drawn as a cube.](public/pooling.svg)
+
+/// caption
+The loss pools over positions, then over the batch.
+///
+```
+
+A hand-written HTML table takes a caption block the same way, so it needs no `<figure>` or `<figcaption>` of its own.
+
+For sub-figures, put the captioned figures in an `html | figure` block and the shared caption after it. The outer fence is longer (`////`) so it reads apart from the captions inside it:
+
+```md
+//// html | figure
+
+![Left panel.](public/a.svg)
+/// caption
+Left.
+///
+
+![Right panel.](public/b.svg)
+/// caption
+Right.
+///
+
+////
+/// caption
+Both panels.
+///
+```
+
+A footnote made only of paragraphs becomes a margin note; one holding a list or code stays in the list at the end, and so does one cited from a table cell, a caption or a heading (it shows on hover).
+
+Defined terms are annotated for you. The first use of each term in every `##` section carries its definition as a margin note. The definitions come from every definition list in the report (a `## Glossary`, a `## Measurements`, a `## References` naming other experiments), and then from `docs/glossary.md`, the shared dictionary. Each is a definition list, in Markdown syntax (the term, then `:   definition` on the next line) or as a `<dl>`. Another term line above the same definition adds a wording. A term line is matched whole, commas and parentheses included, so `Selection rule (frozen)` never marks "frozen"; to add wordings that should not show in the list, give the line a `data-forms` attribute split on semicolons (`ᾱ (containment) {data-forms="ᾱ; containment"}`, or `<dt data-forms="…">`). A term written as a link or in code keeps that markup in its note. Definitions take the same inline Markdown as the text, math included. Matching is whole-word and case-insensitive, covers prose and link text, and skips code, headings, tables, captions and the lists themselves. In link text, the marker goes after the term's own words and the note after the link. `[the spread](term:band)` marks a use in other words, or of a term kept off auto-matching (`Band {.manual}`, for everyday words). A term written as a link names another experiment, so every use of it is set in italics (a `<cite>`); in link text only the name is italic. Any use with a note beside it, a term or a work, has a small raised ring after it, on paper too, and a line never starts with the ring or with a stop right after it. Mechanics: `src/mini/lit/notes.py`.
+
+```md
+## References
+
+[gpt-sweep](/docs/gpt-sweep/report.py)
+:   Compares nGPT with a LayerNorm baseline across three peak learning rates, and traces a residual-step bug in the scalar-gate variant across widths.
+```
+
+So a list that a reader may want to look back at, such as the measurements or the other experiments a report builds on, is a definition list rather than a bulleted one, and its entries then follow the reader through the report.
+
+Prefer a glossary term to a footnote when the aside defines a word the reader will meet again: the definition then shows beside the word in every section, and other reports can share it. A term whose meaning holds across reports goes in `docs/glossary.md`, and one used in a narrower sense goes in the report's own glossary. Keep footnotes for one-off asides, such as a caveat, a source, or a side calculation.
+
+Lead each footnote and definition with a few words to jog the memory, as a short first sentence or a head before a colon ("Exponential moving average: a running average that …"). That lead is the gloss. On a wide screen the margin shows only the gloss until the note is hovered or focused. On paper the margin only ever shows the gloss: footnotes print in full in the list at the end, but a shared definition prints nowhere else, so its gloss has to stand on its own.
 
 Other admonition types and their icons: `details` (folds, unobtrusive), `admonition` (unadorned), `note` ℹ️, `tip` 💡, `important` 💬, `warning` ⚠️, `error` 🛑. The `| title` is optional, except for `details`.
 

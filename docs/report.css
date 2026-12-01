@@ -1,25 +1,38 @@
 /* Shared report styles.
  *
- * Single source of truth for cross-report presentation polish. Applied two ways
- * (see eng/ and mini.reports.set_report_styles):
- *   - baked into each export by the exporter, before it prints the PDF, so it ships
- *     in the raw bundle;
+ * Single source of truth for cross-report presentation polish, and the whole of the
+ * print block. Applied two ways (see eng/ and mini.reports.set_report_styles):
+ *   - inlined into every page mini.lit renders (`./go render`, `./go serve`, and the
+ *     export), so it shows live while editing and ships in the raw bundle;
  *   - re-injected from *this* file at site-build time, so central edits here update
  *     every published report without re-exporting anything.
- * Keep it small and selector-scoped; it layers on top of mini.lit's own sheet
- * (`main.lit` is a literate script's content column; that sheet already covers
- * figures, captions, tables, admonitions and footnotes on screen, so the rules here
- * are the report-specific pieces and the print ones). */
+ * Keep it small and selector-scoped; it layers on top of mini.lit's own sheets
+ * (base.css and lit.css, which map where the rest of the CSS lives). `main.lit` is a
+ * literate script's content column; those sheets already cover figures, captions,
+ * tables, admonitions and footnotes on screen, so the rules here are the
+ * report-specific pieces and the print ones. */
 
-/* Captions on authored figures — a table / other HTML-SVG body wrapped by
- * mini.vis.figure_html with class="report-figure" — get the same muted italic look
- * `themed` bakes into image captions, so every report caption reads alike. */
-figure.report-figure > figcaption {
-  margin-top: 0.6em;
-  font-size: 0.9em;
-  font-style: italic;
-  opacity: 0.75;
-  text-wrap: balance;
+/* A glossary term or cited work with a note beside it (mini.lit.notes) carries a small
+ * raised ring, in place of the dotted underline that pages exported before this rule
+ * still bake in (hence the reset). The ring is a bordered box, so it is the same in every
+ * font. mini.lit.notes writes it as an element (.term-ring) beside the term's last word,
+ * so a line cannot break between the two; pages rendered before that draw it after the
+ * term instead. */
+main.lit dfn.term {
+  text-decoration: none;
+}
+main.lit .term-ring,
+main.lit dfn.term:not(:has(.term-ring))::after {
+  display: inline-block;
+  width: round(0.16em, 1px);
+  height: round(0.16em, 1px);
+  margin-left: 0.06em;
+  border: 0.06em solid color-mix(in srgb, var(--fg) 55%, transparent);
+  border-radius: 50%;
+  vertical-align: 0.6em;
+}
+main.lit dfn.term:not(:has(.term-ring))::after {
+  content: "";
 }
 
 /* Colour swatch: a small square tinted via the `--sw` custom property, so each
@@ -33,7 +46,7 @@ figure.report-figure > figcaption {
  * a single `--sw`, so the square tracks the same pair a `light_dark` figure uses. The two
  * hexes ride in separate properties because the element's own `style=` would outrank any
  * rule that tried to reassign `--sw` directly. Theme detection mirrors the themed-figure
- * CSS in mini.vis.figures: an explicit theme on the body element wins, and the OS preference
+ * rules in mini.lit's sheet: an explicit theme on the body element wins, and the OS preference
  * applies only where the body states none. (No literal body tag in this comment: the
  * export injects its chips after the first one it finds.) */
 .sw-themed {
@@ -70,8 +83,57 @@ main.lit p:has(+ h1) > mark:only-child {
   }
 }
 
-/* Authored report tables. Headings left-align with their columns by default; annotate
- * numeric columns (header and cells) with class="num" to right-align on tabular figures. */
+/* A verdict badge in a hypothesis heading — `<mark class="verdict pass">✓ Pass</mark>`,
+ * hoisted from the section's verdict admonition at page-build time
+ * (mini.reports.mark_verdicts). The hoist wraps the heading's words in a span, and the
+ * heading becomes a flex row of the two, so the badge sits at the right edge on the
+ * first line however the words wrap. Plain coloured text, which also prints: in ink the
+ * glyph and the word carry it without the colour. */
+main.lit :is(h2, h3):has(> mark.verdict) {
+  display: flex;
+  align-items: baseline;
+  column-gap: 0.4em;
+
+  > .heading-words {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+main.lit :is(h2, h3) > mark.verdict {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  font-size: 0.6em;
+  font-weight: 600;
+  line-height: 1.7;
+  white-space: nowrap;
+
+  &.pass {
+    color: #2a9d5c;
+  }
+  &.miss {
+    color: #c33;
+  }
+  &.partial {
+    color: #d9822b;
+  }
+  &.unresolved {
+    opacity: 0.7;
+  }
+  &.decided {
+    color: #2b6cb0;
+  }
+}
+
+/* Authored report tables, a step smaller than the prose so more columns fit. Headings
+ * left-align with their columns by default; annotate numeric columns (header and cells)
+ * with class="num" to right-align on tabular figures. */
+.report-table {
+  font-size: 0.75em;
+}
 .report-table th {
   text-align: left;
 }
@@ -151,18 +213,31 @@ main.lit details:not(:open) {
 @media print {
   @page {
     size: 158mm 1010mm;
-    margin: 10mm 20mm 12mm;
+    /* Side margins are small here and the reading measure comes from `--measure`
+     * below, so a figure or a table can reach past the text into the page's margins
+     * the way it does on screen. Text still sits 20mm in from the paper edge. */
+    margin: 10mm 5mm 12mm;
   }
-  nav[data-mini-banner] {
-    display: none;
+  :root {
+    /* 118mm — the line length the 20mm side margins used to give, kept as it was. */
+    --measure: 118mm;
+    /* Margin notes (below). The centred column leaves 15mm beside it inside the page's
+     * margins, where Chromium stops painting. A note stops --note-edge short of that,
+     * clear of the change bars and stamp of a review print, and overlaps the text by
+     * the rest. */
+    --note-width: 22mm;
+    --note-gap: 2mm;
+    --note-edge: 2mm;
   }
-
-  /* Type. 11pt body on a ~120mm column is about 60 characters a line. */
-  html {
+  /* Type. 11pt body on a ~120mm column is about 60 characters a line. Both elements:
+   * the root sets the rem, and the body's own 0.9rem screen size comes off. */
+  html,
+  body {
     font-size: 11pt;
   }
   main.lit p,
-  main.lit li {
+  main.lit li,
+  main.lit dd {
     /* Spacious, for hand-written annotations. */
     line-height: 2.5;
   }
@@ -176,12 +251,28 @@ main.lit details:not(:open) {
   main.lit a:visited {
     color: #1d3f78;
   }
+  /* Dark blue is close to black on e-ink, so a faint underline marks the link. */
+  main.lit a:not(.footnote-backref) {
+    text-decoration: underline;
+    text-decoration-color: rgb(29 63 120 / 0.35);
+    text-decoration-thickness: 0.06em;
+    text-underline-offset: 0.2em;
+  }
+  /* No tint behind admonitions on paper: a filled block flickers on e-ink as the page
+   * redraws, and the left rule marks the block on its own. */
+  .admonition,
+  main.lit details {
+    background: none;
+    border-radius: 0;
+    padding-block: 0;
+  }
 
   /* Each top-level section starts a fresh page, so the reader swipes between sections and
    * scrolls within one. The title has no h2, so the first page is the title, the
    * findings, and whatever else precedes the first section. */
   main.lit h2 {
     break-before: page;
+    margin-top: 0;
   }
 
   /* Keep things together. A hint rather than a rule: a block taller than a page still
@@ -189,10 +280,14 @@ main.lit details:not(:open) {
   .admonition,
   figure,
   pre,
+  table,
   blockquote,
   main.lit details {
     break-inside: avoid;
   }
+  h1,
+  h2,
+  h3,
   .admonition-title,
   figcaption:first-child {
     break-after: avoid;
@@ -207,31 +302,79 @@ main.lit details:not(:open) {
     display: table-header-group;
   }
 
-  /* Figures are always the light variant. The themed-figure CSS (mini.vis.figures) picks
-   * the pair by the page theme; paper has one. */
-  figure[class*="mini-themed-figure"] .mini-themed-img-light {
+  /* Figures are always the light variant. The themed-figure rules in mini.lit's sheet
+   * pick the pair by the page theme; paper has one. */
+  .mini-themed-figure .mini-themed-img-light {
     display: block !important;
   }
-  figure[class*="mini-themed-figure"] .mini-themed-img-dark {
+  .mini-themed-figure .mini-themed-img-dark {
     display: none !important;
+  }
+
+  /* Margin notes (mini.lit.notes, laid out on screen by mini.lit's sheet), beside the
+   * text, in type small enough to leave the text alone (zoom in to read it). Floats that
+   * clear each other stack, so a note never overlaps the one before it; it slides down.
+   * A note is only its gloss here (mini.lit's sheet), so the footnote list keeps the whole
+   * of each note, and a report's own glossary the whole of each definition. */
+  main.lit > :is(figure, table, h2, hr, .footnote) {
+    clear: right;
+  }
+  main.lit .sidenote:not(.popover) {
+    display: block;
+    position: static;
+    max-width: none;
+    padding: 0;
+    background: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    float: right;
+    clear: right;
+    width: var(--note-width);
+    margin-block: 0.4em;
+    margin-left: var(--note-gap);
+    margin-right: calc(-1 * min((100vw - var(--measure)) * 0.5 - var(--note-edge), var(--note-width) + var(--note-gap)) - var(--column-inset));
+    font-family: var(--font-sans);
+    font-size: 6pt;
+    font-style: normal;
+    font-weight: normal;
+    line-height: 1.3;
+    text-indent: 0;
+    color: inherit;
+    text-align: left;  /* a narrow justified line opens wide gaps between words */
+    hyphens: auto;
+  }
+  .sidenote-number,
+  .glossnote-term {
+    font-weight: 700;
+  }
+  /* A term with its note beside it keeps its small raised ring (above), and a link in
+   * one, a link holding one, or one naming another experiment, takes no link underline of
+   * its own, so it does not read as a plain link (and the underline does not stop short
+   * at the ring). */
+  main.lit :is(dfn.term a, a:has(dfn.term), a:has(cite)):not(.footnote-backref) {
+    text-decoration: none;
   }
 
   /* Tables. Nothing scrolls on paper, so the screen tricks come off: the horizontal
    * scroll box and the nowrap that fed it. The table becomes a real table again, so
-   * auto layout can wrap its cells to fit the column, and the type is a step smaller so
-   * more columns fit before they do. A swatch stays with its word (join them with a
-   * non-breaking space). */
+   * auto layout can wrap its cells to fit the column. A swatch stays with its word (join
+   * them with a non-breaking space). */
   main.lit table.report-table {
     display: table;
     overflow: visible;
     white-space: normal;
-    font-size: 0.75em;
     width: auto;
     max-width: 100%;
-    margin-inline: 0;
+    margin-inline: auto;
   }
   /* Cell padding is the widest thing in a nine-column table once the words wrap. */
   main.lit table.report-table :is(th, td) {
     padding-inline: 0.35em;
+  }
+  /* A value and its spread, `0.023 ±0.004`, each read as one number. Keep the parts
+   * whole and let the break fall between them when a column is tight. */
+  main.lit table.report-table td.num .range {
+    white-space: nowrap;
   }
 }
