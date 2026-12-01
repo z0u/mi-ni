@@ -10,7 +10,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import optax
-from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree
+from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray, PyTree
 
 from experiment.model import LanguageModel
 
@@ -55,6 +55,41 @@ def make_train_step(optimizer: optax.GradientTransformation):
         return model, opt_state, loss
 
     return train_step
+
+
+def make_scanned_train_step(optimizer: optax.GradientTransformation, n_steps: int):
+    """Build a jitted function that runs up to *n_steps* training steps in one dispatch, as a `lax.scan`.
+
+    A small model's step is bound by the host: Python dispatch and CUDA calls take longer than the arithmetic. So one call per step leaves the card idle between steps, and several per call cuts the cost per step (about half on an L4, in z0u/sca2's measurements) with the same weights. The function takes the model, the optimizer state, inputs and targets with a leading step axis (`[n_steps, B, T]`), one key per step, and a boolean `live` array. A step whose flag is off passes the state through untouched, so the last dispatch of an epoch is padded to the one compiled shape rather than compiled again. It returns the model, the state, and each step's loss (zero where not live).
+    """
+    step = make_train_step(optimizer)
+
+    @eqx.filter_jit
+    def train_steps(
+        model: LanguageModel,
+        opt_state: PyTree,
+        xs: Int[Array, "N B T"],
+        ys: Int[Array, "N B T"],
+        keys: PRNGKeyArray,
+        live: Bool[Array, " N"],
+    ) -> tuple[LanguageModel, PyTree, Float[Array, " N"]]:
+        carry, static = eqx.partition((model, opt_state), eqx.is_array)
+
+        def body(carry, inputs):
+            x, y, key, on = inputs
+
+            def go(carry):
+                m, s = eqx.combine(carry, static)
+                m, s, loss = step(m, s, x, y, key)
+                return eqx.filter((m, s), eqx.is_array), jnp.asarray(loss, jnp.float32)
+
+            return jax.lax.cond(on, go, lambda carry: (carry, jnp.zeros((), jnp.float32)), carry)
+
+        carry, losses = jax.lax.scan(body, carry, (xs, ys, keys, live), length=n_steps)
+        model, opt_state = eqx.combine(carry, static)
+        return model, opt_state, losses
+
+    return train_steps
 
 
 @eqx.filter_jit

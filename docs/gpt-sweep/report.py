@@ -67,7 +67,7 @@ geometry bug in our simplified nGPT residual — found, and fixed in one line.
 This is a **report**: it reads results the experiment already produced and
 renders them. The experiment itself is [`experiment.py`](./experiment.py), an
 importable `main(ctx)` DAG (one data-prep step, then a fifteen-cell GPU sweep)
-run from the CLI on Modal L4s (the `train` role binds the GPU + timeout):
+run from the CLI on Modal L40Ss (the `train` role binds the GPU + timeout):
 
 ```bash
 bin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 15

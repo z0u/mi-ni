@@ -4,6 +4,9 @@ import math
 import queue
 
 import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
 import numpy as np
 import pytest
 
@@ -19,6 +22,9 @@ from experiment.config import (
     TokenizerConfig,
     TrainingConfig,
 )
+from experiment.model import build_model
+from experiment.training.loop import make_scanned_train_step, make_train_step
+from experiment.training.optimizer import configure_optimizer
 from mini.progress import ProgressMessage, progress_context
 
 VOCAB = [chr(ord("a") + i) for i in range(26)]
@@ -97,3 +103,32 @@ def test_progress_emitted_during_training(data_dir):
     assert steps == sorted(steps)
     assert {m.total for m in messages} == {max(steps)}, "final step should equal the reported total"
     assert "loss=" in messages[-1].message
+
+
+@pytest.mark.parametrize("architecture", ["gpt", "ngpt"])
+def test_a_scanned_dispatch_trains_as_the_one_step_loop_does(architecture):
+    """Five steps in one padded scan give the same weights and losses, bit for bit, as five calls of the single step; padding steps change nothing."""
+    config = make_training_config(dropout=0.1 if architecture == "gpt" else 0, architecture=architecture)
+    model = build_model(config.model, key=jr.key(0))
+    optimizer = configure_optimizer(model, config.optimizer, 1e-3)
+    state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
+    rng = np.random.default_rng(0)
+    xs = rng.integers(1, 27, size=(8, 8, 64)).astype(np.int32)
+    ys = rng.integers(1, 27, size=(8, 8, 64)).astype(np.int32)
+    keys = jr.split(jr.key(1), 8)
+    n = 5
+
+    step = make_train_step(optimizer)
+    m1, s1, losses1 = model, state, []
+    for i in range(n):
+        m1, s1, loss = step(m1, s1, xs[i], ys[i], keys[i])
+        losses1.append(float(loss))
+
+    m2, _, losses2 = make_scanned_train_step(optimizer, 8)(model, state, xs, ys, keys, jnp.arange(8) < n)
+
+    assert np.asarray(losses2)[:n].tolist() == losses1
+    assert np.all(np.asarray(losses2)[n:] == 0)
+    for a, b in zip(
+        jax.tree.leaves(eqx.filter(m1, eqx.is_array)), jax.tree.leaves(eqx.filter(m2, eqx.is_array)), strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
