@@ -66,11 +66,11 @@ geometry bug in our simplified nGPT residual — found, and fixed in one line.
 
 This is a **report**: it reads results the experiment already produced and
 renders them. The experiment itself is [`experiment.py`](./experiment.py), an
-importable `main(ctx)` DAG (one data-prep step, then a fifteen-cell GPU sweep)
+importable `main(ctx)` DAG (one data-prep step, then an eighteen-cell GPU sweep)
 run from the CLI on Modal L40Ss (the `train` role binds the GPU + timeout):
 
 ```bash
-bin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 15
+bin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 18
 ```
 
 On completion the experiment publishes its val-loss curves to the project
@@ -82,7 +82,7 @@ curves = load_curves()
 if not curves:
     stop(
         "No results yet — run the experiment (it publishes its curves to the store on completion):\n\n"
-        "```bash\nbin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 15\n```"
+        "```bash\nbin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 18\n```"
     )
 
 _flat = {(a, lr): v for a in ARCHS for lr in LRS if (v := curves.get(f"{a}|{lr}"))}
