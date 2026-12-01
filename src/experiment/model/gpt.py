@@ -15,6 +15,7 @@ from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from experiment.config import ModelConfig
 from experiment.model._shared import (
+    embed_tokens,
     LanguageModel,
     LayerNorm,
     Linear,
@@ -132,7 +133,7 @@ class GPT(LanguageModel):
         log.info("number of parameters: %.2fM", self.get_num_params() / 1e6)
 
     def __call__(self, idx: Int[Array, "B T"], *, key: PRNGKeyArray | None = None):
-        x: Float[Array, "B T C"] = self.transformer.wte[idx]
+        x: Float[Array, "B T C"] = embed_tokens(self.transformer.wte, idx)
         # Gradient-checkpoint each block: the backward pass recomputes
         # activations instead of storing every layer's O(T²) attention maps.
         enc = self.transformer.rotary_enc

@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -143,6 +144,15 @@ def repinned(api: GitHub, number: int) -> list[str]:
     return sorted(set(PIN.findall((lock or {}).get("patch") or "")))
 
 
+def skipped_tags(repo: Path) -> frozenset[str]:
+    """The tags `[tool.mini] snapshot-skip-tags` in the checkout's `pyproject.toml` names: ones from before the site build as it is now, which would fail to build on every run (they never get a copy to carry forward)."""
+    path = repo / "pyproject.toml"
+    if not path.exists():
+        return frozenset()
+    config = tomllib.loads(path.read_text()).get("tool", {}).get("mini", {})
+    return frozenset(config.get("snapshot-skip-tags", ()))
+
+
 def snapshot_tags(repo: Path, remote: str) -> list[Tag]:
     """The remote's tags that get a snapshot, in name order, each with the commit it names. A listing that fails raises, so the run stops rather than deploying a site with no snapshots."""
     listing = git("ls-remote", "--tags", remote, cwd=repo)
@@ -157,7 +167,8 @@ def snapshot_tags(repo: Path, remote: str) -> list[Tag]:
     for name in sorted(shas):
         if not TAG_NAME.match(name):
             print(f"::warning::tag {name!r} isn't a plain path segment, so it gets no snapshot")
-    return [Tag(name, shas[name]) for name in sorted(shas) if TAG_NAME.match(name)]
+    skip = skipped_tags(repo)
+    return [Tag(name, shas[name]) for name in sorted(shas) if TAG_NAME.match(name) and name not in skip]
 
 
 def carried(previous: Path | None, tag: Tag) -> Path | None:

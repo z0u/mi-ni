@@ -1,7 +1,7 @@
 """
 Architecture sweep: GPT versus nGPT, plus the nGPT residual-bug ablation.
 
-Two coordinated sweeps over one data-prep step, run on Modal L4s:
+Two coordinated sweeps over one data-prep step, run on Modal L40Ss:
 
 1. **Architecture × learning rate** (9 cells) at the base size — baseline
    LayerNorm GPT against nGPT (per-channel and scalar gates), swept across three
@@ -16,15 +16,16 @@ Two coordinated sweeps over one data-prep step, run on Modal L4s:
    LERP is width-flat by construction.
 
 This is the *definition* — an importable ``main(ctx)`` DAG with no compute baked
-in. Drive it on Modal L4s from the CLI; the companion ``report.py`` reads the
+in. Drive it on Modal L40Ss from the CLI; the companion ``report.py`` reads the
 durable results and renders them.
 
-    # one data-prep run, then eighteen training runs fanned out across L4s:
+    # one data-prep run, then eighteen training runs fanned out across L40Ss:
     bin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 18
     bin/mini status gpt-sweep    # no --app needed — the launch backend sticks
+    bin/mini watch gpt-sweep     # returns once a lead has compiled: run again to launch its group
 
 The hardware is bound by role (see ``roles`` below): ``prep`` runs CPU-only, ``train``
-on L4s — so ``main`` names labels, not GPUs. Re-run to advance/resume — done cells are memo hits, so a crash heals by re-running
+on L40Ss — so ``main`` names labels, not GPUs. Re-run to advance/resume — done cells are memo hits, so a crash heals by re-running
 and a failed cell is recovered with ``bin/mini retry gpt-sweep``. Adding an LR,
 architecture, or width below and re-running launches only the new cells.
 """
@@ -185,7 +186,12 @@ def publish_curves(results: list[tuple]) -> str:
 def main(ctx: Ctx) -> list[tuple]:
     meta = ctx.run(prepare_data, role="prep")  # CPU prep; suspends until done
     configs, labels = zip(*build_sweep(meta), strict=True)
-    results = ctx.map(train_one, configs, labels, role="train")  # GPU sweep that depends on prep
+    # Cells with one model config differ only in learning rate, which the training step takes as an input, so they
+    # run one compiled program: each such group launches one cell first, and the rest once it has compiled, to load
+    # its program from the shared compilation cache rather than wait for it on a card of their own.
+    results = ctx.map(
+        train_one, configs, labels, role="train", lead=lambda config, label: config.model.model_dump_json()
+    )
     ctx.run(publish_curves, results, role="prep")  # share the curves by name for the report
     return results
 
@@ -195,8 +201,10 @@ experiment = Experiment(
     main=main,
     roles={
         "prep": {},  # CPU-only: data download + tokenize
-        # L4 is right-sized for these batch-16 cells; the largest (width 128,
-        # depth 12) takes ~13 min, so the per-task timeout allows generous slack.
-        "train": dict(gpu="L4", timeout=1500),  # GPU sweep cells
+        # The L40S alone: with sixteen steps a dispatch it was the cheapest card per
+        # step for a model of this size (eng/gpu-efficiency.md), and a fallback to another card model would
+        # give its cells other numbers. On an L4 the largest cell (width 128,
+        # depth 12) took ~13 min; the timeout keeps that as slack.
+        "train": dict(gpu="L40S", timeout=1500),  # GPU sweep cells
     },
 )

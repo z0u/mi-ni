@@ -86,9 +86,9 @@ elif APP_TYPE == "modal":
     app = (
         ModalApparatus("nanogpt")
         .w(
-            gpu="L4",
+            gpu="L40S",
             max_containers=1,
-            timeout=int(t("30 min")),  # cold L4: JIT-compile + a full 100-epoch run
+            timeout=int(t("30 min")),  # cold start: JIT-compile + a full 100-epoch run
         )
         .before_each(logging_config.apply)
     )

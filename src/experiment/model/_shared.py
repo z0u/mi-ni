@@ -105,6 +105,15 @@ class RotaryEncoding(eqx.Module):
         return jnp.concatenate((-x2, x1), axis=-1)
 
 
+def embed_tokens(wte: Float[Array, "V C"], idx: Int[Array, "B T"]) -> Float[Array, "B T C"]:
+    """Look up token embeddings as a product with a one-hot matrix rather than an index into the table.
+
+    At full precision it selects the same values as `wte[idx]`, bit for bit, but its gradient is a matrix product where the index's was a scatter-add. A GPU scatter-add accumulates in whatever order its atomic writes land, so it differs from run to run, even with the compiled program shared (`mini.compile_cache`, `eng/determinism.md`).
+    """
+    one_hot = jax.nn.one_hot(idx, wte.shape[0], dtype=wte.dtype)
+    return jnp.matmul(one_hot, wte, precision=jax.lax.Precision.HIGHEST)
+
+
 class Scale(eqx.Module):
     """Learnable scalar (n=1) or per-channel (n=d) gain with nGPT's reparametrization.
 
@@ -117,7 +126,9 @@ class Scale(eqx.Module):
 
     def __init__(self, n: int, init: float, scale: float):
         self.forward_scale = init / scale
-        self.weight = jnp.full((n,), scale)
+        # An explicit dtype: from a bare Python float the array is weakly typed, a training step hands it back
+        # strongly typed, and the jitted step compiles again for the new signature (twice, with Adam's moments).
+        self.weight = jnp.full((n,), scale, dtype=jnp.float32)
 
     def __call__(self) -> Array:
         return self.weight * self.forward_scale

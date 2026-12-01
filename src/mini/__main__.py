@@ -242,6 +242,15 @@ def _dag_note(store: MemoStore, state: RunState) -> str:
     return "DAG suspended at the last tick — re-run to advance"
 
 
+def _held_note(store: MemoStore) -> str:
+    """How many cells a ``map(lead=True)`` is holding back for its lead's first compile (they have no records yet), or empty."""
+    held = store.meta().get("held") or {}
+    if not (n := sum(len(keys) for keys in held.values())):
+        return ""
+    leads = ", ".join(held)
+    return f"{n} held until {leads} {'compiles' if len(held) == 1 else 'compile'}"
+
+
 def _numerics_moved(records: list[dict]) -> tuple[int, dict[str, tuple[tuple[str, ...], str]]]:
     """How many DONE results were computed under numerics packages that have since moved, and what moved.
 
@@ -532,7 +541,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(json.dumps(build(args.name, args, state, store, current, stale)))
         return
     header = f"{args.name}  —  {state}  ({len(current)} tasks{f', +{len(stale)} superseded' if stale else ''})"
-    for suffix in (_budget_suffix(store), _dag_note(store, state)):
+    for suffix in (_budget_suffix(store), _dag_note(store, state), _held_note(store)):
         if suffix:
             header += f"  ·  {suffix}"
     print(header)
@@ -848,7 +857,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
     The read-only twin of ``run --watch``: it renders a run this process didn't launch (e.g. a detached/Modal run), polling the durable records without ever advancing the DAG. Ctrl-C stops watching; the workers live on.
 
-    The exit code names the branch, so a monitor never parses the output to decide: 0 = settled all-DONE; 1 = settled with FAILED/CANCELLED; 3 = needs attention *now* (a task settled terminally mid-stage — e.g. a watchdog fired — or a worker went stale/wedged); 124 = ``--timeout`` elapsed with work still in flight. ``--json`` swaps the live bars for one compact summary object (the ``status --brief --json`` shape plus ``outcome``/``reason``).
+    The exit code names the branch, so a monitor never parses the output to decide: 0 = settled all-DONE; 1 = settled with FAILED/CANCELLED; 3 = needs attention *now* (a task settled terminally mid-stage — e.g. a watchdog fired — or a worker went stale/wedged); 0 also when a ``map(lead=True)``'s lead has compiled, so ``run`` launches the cells held for it; 124 = ``--timeout`` elapsed with work still in flight. ``--json`` swaps the live bars for one compact summary object (the ``status --brief --json`` shape plus ``outcome``/``reason``).
     """
     from mini.monitor import watch
 
@@ -877,16 +886,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
             payload["reason"] = reason
         print(json.dumps(payload))
     else:
-        if outcome == "attention":
-            print(f"⚠ needs attention: {reason}")
-        elif outcome == "timeout":
-            print(f"⏱ {reason}")
+        if prefix := {"attention": "⚠ needs attention: ", "timeout": "⏱ ", "advance": "▶ "}.get(outcome):
+            print(f"{prefix}{reason}")
         print(f"{args.name}  —  {state}  ({len(current)} tasks)")
         if note := _dag_note(store, state):
             # This watch never ticks, so settling is as far as it can take the run.
             print(f"  … {note} — advance it with: {PROG} run <experiment.py>{_app_suffix(args)}")
     # Exit code = the branch to take, so scripts/monitors can gate without parsing.
-    code = {"attention": 3, "timeout": 124}.get(outcome, 0 if state == RunState.DONE else 1)
+    code = {"attention": 3, "timeout": 124, "advance": 0}.get(outcome, 0 if state == RunState.DONE else 1)
     if code:
         raise SystemExit(code)
 

@@ -56,8 +56,12 @@ def lr_finder_search(
     if start_lr >= end_lr:
         raise ValueError("start_lr must be less than end_lr")
 
-    optimizer = optax.inject_hyperparams(make_optimizer)(learning_rate=start_lr)
     initial_params = eqx.filter(model, eqx.is_inexact_array)
+    optimizer = make_optimizer(learning_rate=start_lr)
+    # An optimizer that already keeps its learning rate in its state is used as it is: wrapped again, the outer
+    # state's learning rate would never reach the inner one.
+    if "learning_rate" not in getattr(optimizer.init(initial_params), "hyperparams", {}):
+        optimizer = optax.inject_hyperparams(make_optimizer)(learning_rate=start_lr)
 
     @eqx.filter_jit
     def test_lr(model: eqx.Module, opt_state, inputs, targets, key: PRNGKeyArray):

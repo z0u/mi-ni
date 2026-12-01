@@ -9,7 +9,7 @@ An experiment is a plain function ``main(ctx)`` that expresses the DAG in ordina
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, overload
+from typing import TYPE_CHECKING, Any, Callable, Hashable, Iterable, Literal, overload
 
 from mini.memo import MemoStore, task_key_parts
 from mini.runs import SETTLED, RunState, describe_numerics_drift, merged_numerics_drift, numerics_drift
@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 __all__ = ["MemoError", "Pending", "TaskFailed", "BudgetExpired", "MISSING", "Ctx", "tick", "retry"]
+
+
+type LeadBy = Literal[True] | Callable[..., Hashable]
+"""What ``Ctx.map``'s ``lead=`` takes: ``True`` for one lead for the whole map, or a function of a cell's arguments that names its group (one lead per group)."""
 
 
 class MemoError(Exception):
@@ -131,6 +135,9 @@ class Ctx:
         # out for itself from the record's ``env`` (see ``mini status``).
         self.numerics_drifted: list[str] = []
         self.numerics_moved: list[dict[str, tuple[str, str]]] = []
+        # Cells a ``map(lead=True)`` is holding back until its lead task has compiled: ``{lead key: [held keys]}``.
+        # Persisted by ``tick``, so a watcher can tell when a re-tick would release them.
+        self.held: dict[str, list[str]] = {}
 
     def _route(self, on: Apparatus | None, role: str | None) -> Apparatus:
         """Resolve which apparatus a step runs on: ``role`` label, ``on=``, or default."""
@@ -180,6 +187,40 @@ class Ctx:
             self.numerics_moved.append(moved)
         return key, state, to_launch
 
+    def _held_back(self, fn: Callable, calls: list[tuple], version: str | None, lead: LeadBy) -> set[str]:
+        """The keys a ``map(lead=...)`` holds back this tick, recording them in ``self.held`` under each group's lead.
+
+        In each group of cells, while no cell has compiled the group's program under the current code (none is a current DONE, and none is RUNNING with progress), the cells that would launch wait for one: a RUNNING cell if there is one, else the first that would launch. A settled record from older code (a stale DONE, or the CANCELLED and FAILED cells an edit relaunches) says nothing about the current program, so it would launch, and counts as cold.
+        """
+        group_of = (lambda *_: None) if lead is True else lead
+        groups: dict[Any, list[tuple[str, str | None]]] = {}
+        for args in calls:
+            key, parts = task_key_parts(fn, args, version)
+            rec = self.store.record(key)
+            current = (rec.get("code_fp"), rec.get("version")) == (parts["code_fp"], parts.get("version"))
+            state = RunState(rec["state"]) if rec.get("state") else None
+            if state == RunState.RUNNING:
+                status = "warm" if rec.get("progress_at") else "running"
+            elif state is None or (state in SETTLED and not current):
+                status = "cold"
+            else:
+                status = "warm" if state == RunState.DONE else "settled"  # a current FAILED stays terminal
+            groups.setdefault(group_of(*args), []).append((key, status))
+        held: set[str] = set()
+        for cells in groups.values():
+            if any(status == "warm" for _, status in cells):
+                continue
+            first = next((key for key, status in cells if status == "running"), None)
+            cold = [key for key, status in cells if status == "cold"]
+            if first is None:
+                if len(cold) < 2:
+                    continue
+                first, cold = cold[0], cold[1:]
+            if cold:
+                self.held[first] = cold
+                held.update(cold)
+        return held
+
     def _task_failed(self, key: str, state: RunState) -> TaskFailed:
         """Build a ``TaskFailed`` for a settled-but-not-DONE key, with its stored traceback + type."""
         return TaskFailed(key, state, self.store.error(key), self.store.record(key).get("exc_type", ""))
@@ -212,6 +253,7 @@ class Ctx:
         on: Apparatus | None = None,
         role: str | None = None,
         allow_partial: Literal[False] = False,
+        lead: LeadBy | Literal[False] = False,
     ) -> list[R]: ...
     @overload
     def map[R](
@@ -222,6 +264,7 @@ class Ctx:
         on: Apparatus | None = None,
         role: str | None = None,
         allow_partial: Literal[True],
+        lead: LeadBy | Literal[False] = False,
     ) -> list[R | _Missing]: ...
     def map[R](
         self,
@@ -231,6 +274,7 @@ class Ctx:
         on: Apparatus | None = None,
         role: str | None = None,
         allow_partial: bool = False,
+        lead: LeadBy | Literal[False] = False,
     ) -> list[R] | list[R | _Missing]:
         """Fan out *fn* over the zipped *iterables*, suspending until the results are ready.
 
@@ -239,9 +283,14 @@ class Ctx:
         Launches every missing cell in one batch, then raises ``Pending`` while any task is still in flight. By default the map is all-or-nothing: once the fan-out has *settled*, any cell that settled ``FAILED``/``CANCELLED`` raises — all of them together, as an ``ExceptionGroup`` of ``TaskFailed`` (so you see every failure, not just the first). ``tick`` won't relaunch a terminal cell, so this is the DAG giving up rather than spinning; ``retry`` heals it.
 
         With ``allow_partial=True`` the map still waits for in-flight tasks, but once everything has settled it returns instead of raising: the result list stays index-aligned with the inputs, with ``MISSING`` in the position of each failed/cancelled cell. This lets the pipeline's later steps run on the subset that succeeded.
+
+        With ``lead=True`` a cold fan-out launches one cell first, the *lead*, and holds the rest back (unclaimed, so nothing is billed for them) until the lead has compiled: until its record shows progress, or it settles. The next tick then launches the rest, which load the lead's programs from the shared compilation cache (:mod:`mini.compile_cache`) rather than each waiting on a card for the first compile. It pays when the cells run the same compiled programs (seeds, or hyperparameters passed into the step as inputs); cells that compile programs of their own only start later. Something has to tick when the lead warms up: ``run --watch`` does, and ``mini watch`` returns (exit 0) so its caller can ``run`` again. A map with a cell already done or warm launches everything at once.
+
+        Cells that run different programs (other widths, other architectures) can't share a compile, so ``lead`` also takes a function of a cell's arguments that names its group, and each group gets a lead of its own: ``ctx.map(train, cfgs, lead=lambda cfg: cfg.model.architecture)``.
         """
         app = self._route(on, role)
         calls = list(zip(*iterables, strict=True))
+        held = self._held_back(fn, calls, version, lead) if lead else set()
         results: list[Any] = []
         batch: list[tuple[str, str, Callable, tuple, list]] = []
         failed: list[tuple[str, RunState]] = []
@@ -249,6 +298,11 @@ class Ctx:
         # to `failed`. Ctx is rebuilt each tick and the first incomplete step raises,
         # so this stays a clean per-tick view across steps.
         for args in calls:
+            if (key := task_key_parts(fn, args, version)[0]) in held:
+                self.requested.append(key)
+                self.pending.append(key)
+                results.append(MISSING)
+                continue
             key, state, to_launch = self._classify(fn, args, version, app)
             if to_launch is not None:
                 batch.append(to_launch)
@@ -270,6 +324,20 @@ class Ctx:
                 [self._task_failed(key, state) for key, state in failed],
             )
         return results
+
+
+def _warm(rec: dict[str, Any]) -> bool:
+    """Whether a task has compiled what its siblings would load: it has reported progress, or it has settled."""
+    return bool(rec.get("progress_at")) or (bool(rec.get("state")) and RunState(rec["state"]) in SETTLED)
+
+
+def held_ready(held: dict[str, list[str]], records: list[dict[str, Any]]) -> str | None:
+    """Why a re-tick would now launch the cells a ``map(lead=True)`` is holding (*held*, from the run's metadata), or ``None`` while it wouldn't: none are held, or their lead is still compiling."""
+    by_key = {r["key"]: r for r in records}
+    for lead, keys in held.items():
+        if _warm(by_key.get(lead, {})):
+            return f"{lead} has compiled; run again to launch the {len(keys)} task(s) held for it"
+    return None
 
 
 def tick(experiment: Experiment, apparatus: Apparatus, keep_stale: bool = False) -> tuple[bool, Any]:
@@ -303,6 +371,7 @@ def tick(experiment: Experiment, apparatus: Apparatus, keep_stale: bool = False)
             requested=list(dict.fromkeys(ctx.requested)),
             kept_stale=list(dict.fromkeys(ctx.stale_kept)),
             complete=complete,
+            held=ctx.held,
         )
         _warn_numerics_drift(ctx)
         # After main, which refreshed each queued task's launch spec to this wake's

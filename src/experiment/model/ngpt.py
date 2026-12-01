@@ -26,6 +26,7 @@ from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from experiment.config import ModelConfig
 from experiment.model._shared import (
+    embed_tokens,
     LanguageModel,
     Linear,
     RotaryEncoding,
@@ -211,7 +212,7 @@ class NGPT(LanguageModel):
 
     def __call__(self, idx: Int[Array, "B T"], *, key: PRNGKeyArray | None = None):
         # Token embeddings, projected onto the unit hypersphere.
-        x: Float[Array, "B T C"] = normalize(self.transformer.wte[idx])
+        x: Float[Array, "B T C"] = normalize(embed_tokens(self.transformer.wte, idx))
 
         # Gradient-checkpoint each block: the backward pass recomputes
         # activations instead of storing every layer's O(T²) attention maps.
