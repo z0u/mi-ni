@@ -25,7 +25,7 @@ from rich.progress import (
 from mini.apparatus import Apparatus
 from mini.experiment import Experiment
 from mini.memo import PollCache
-from mini.orchestration import BudgetExpired, tick
+from mini.orchestration import BudgetExpired, held_ready, tick
 from mini.runs import SETTLED, RunState, in_declared_phase, is_queued, progress_age, stale_heartbeat, stale_progress
 
 __all__ = ["drive_and_watch", "watch"]
@@ -177,6 +177,7 @@ def watch(
 
     - ``"settled"`` — every current task settled (*reason* is ``None``);
     - ``"attention"`` — something *happened* that a monitor should act on now, rather than waiting for the rest of the stage: a task settled FAILED/CANCELLED that wasn't terminal when the watch began (e.g. a watchdog fired, or a vanished worker was reaped), or a RUNNING task's liveness went stale (stale heartbeat / frozen step, held across two consecutive polls — the thresholds themselves are the debounce);
+    - ``"advance"`` — the lead of a ``map(lead=True)`` has compiled, so a tick would launch the cells held for it (*reason* says which);
     - ``"timeout"`` — *timeout* seconds elapsed with work still in flight.
 
     Terminal tasks from *before* the watch never trigger attention (a run deliberately advanced past a failed cell would otherwise wake every watcher immediately). Lets ``KeyboardInterrupt`` propagate (the caller reports; workers live on).
@@ -186,6 +187,7 @@ def watch(
     deadline = time.monotonic() + timeout if timeout else None
     baseline: set[str] | None = None  # keys already terminal at the first poll
     stale_polls: dict[str, int] = {}  # consecutive polls a key has looked stale
+    held = store.meta().get("held") or {}  # set by a tick, which this watch never does
     with _progress(console) as progress:
         bars = _Bars(progress)
         while True:
@@ -207,6 +209,8 @@ def watch(
                 return current, "settled", None
             if fresh := sorted(terminal.keys() - baseline):
                 return current, "attention", f"{fresh[0]} settled {terminal[fresh[0]]}"
+            if held and (why := held_ready(held, current)):
+                return current, "advance", why
             for rec in current:
                 key = rec["key"]
                 stale_polls[key] = stale_polls.get(key, 0) + 1 if (why := _stale_reason(rec)) else 0
@@ -245,6 +249,7 @@ def drive_and_watch(
             bars.update(cache.records(store))
             if done:
                 return payload
+            held = store.meta().get("held") or {}
             # Read-only poll until the in-flight set settles — no re-ticking.
             while True:
                 if cancelled := apparatus.enforce_budget(store):  # over budget — tear down in-flight tasks
@@ -256,6 +261,8 @@ def drive_and_watch(
                     apparatus.launch_queued(store)  # and hand freed slots to queued tasks
                 bars.update(records)
                 if not any(r.get("state") == RunState.RUNNING for r in records):
+                    break
+                if held and held_ready(held, records):  # a lead has compiled: re-tick to launch its held cells
                     break
                 time.sleep(poll)
             # Loop back to re-tick. Any terminal-but-not-DONE task (FAILED/CANCELLED)

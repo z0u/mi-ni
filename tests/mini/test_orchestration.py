@@ -561,3 +561,88 @@ def test_numerics_warning_names_the_drift_and_grows_with_the_hits_it_covers(tmp_
     with caplog.at_level(logging.WARNING, logger="mini.orchestration"):
         _drive(exp, app)
     assert caplog.text == ""  # a watching driver ticks every few seconds; the answer doesn't change
+
+
+def test_a_lead_map_holds_the_rest_until_its_lead_compiles(tmp_path: Path):
+    """With ``lead=True`` the first tick launches one cell and records the rest as held for it; while the lead is cold, a re-tick launches nothing more; once the lead reports progress (its first step compiled), the next tick launches the rest."""
+    gate = tmp_path / "gate"
+
+    def train(x):
+        from mini.progress import emit_progress
+
+        if x == 1:  # the lead: progress, then wait so the test can look at the held cells
+            emit_progress(1, 2)
+            while not gate.exists():
+                time.sleep(0.01)
+        return x * 10
+
+    exp, app = _setup("lead", lambda ctx: ctx.map(train, [1, 2, 3], lead=True), tmp_path)
+    store = app.memo_store()
+    assert tick(exp, app)[0] is False
+    lead = task_key(train, (1,))
+    held = store.meta()["held"]
+    assert list(held) == [lead] and sorted(held[lead]) == sorted([task_key(train, (2,)), task_key(train, (3,))])
+    assert not store.record(task_key(train, (2,))).get("state"), "a held cell was claimed"
+
+    deadline = time.monotonic() + 30
+    while not store.record(lead).get("progress_at"):
+        assert time.monotonic() < deadline, "the lead never reported progress"
+        time.sleep(0.01)
+    assert orchestration.held_ready(held, store.records())
+    tick(exp, app)
+    assert store.record(task_key(train, (2,))).get("state") == RunState.RUNNING
+    assert store.meta()["held"] == {}
+    gate.touch()
+    assert _drive(exp, app) == [10, 20, 30]
+
+
+def test_a_lead_map_with_one_cell_to_launch_holds_nothing(tmp_path: Path):
+    """A fan-out with nothing to share a compile with launches as usual."""
+
+    def train(x):
+        return x
+
+    exp, app = _setup("lone", lambda ctx: ctx.map(train, [1], lead=True), tmp_path)
+    assert _drive(exp, app) == [1]
+    assert app.memo_store().meta()["held"] == {}
+
+
+def test_watch_returns_when_a_lead_has_compiled(tmp_path: Path):
+    """``mini watch`` never ticks, so it hands back (outcome ``advance``) once the lead reports progress, for its caller to ``run`` again."""
+    from mini.monitor import watch
+
+    gate = tmp_path / "gate"
+
+    def train(x):
+        from mini.progress import emit_progress
+
+        emit_progress(1, 2)
+        while not gate.exists():
+            time.sleep(0.01)
+        return x
+
+    exp, app = _setup("leadwatch", lambda ctx: ctx.map(train, [1, 2], lead=True), tmp_path)
+    tick(exp, app)
+    try:
+        _, outcome, reason = watch(app, poll=0.01, console=Console(quiet=True), timeout=30)
+        assert outcome == "advance" and reason and "1 task(s) held" in reason
+    finally:
+        gate.touch()
+    assert _drive(exp, app) == [1, 2]
+
+
+def test_a_grouped_lead_map_gives_each_group_a_lead(tmp_path: Path):
+    """With ``lead=`` a function of the cell's arguments, each group of cells (one compiled program each) launches one lead and holds the rest of its group."""
+
+    def train(arch, lr):
+        return f"{arch}@{lr}"
+
+    archs, lrs = ["gpt", "gpt", "ngpt", "ngpt", "ngpt"], [1, 2, 1, 2, 3]
+    exp, app = _setup("groups", lambda ctx: ctx.map(train, archs, lrs, lead=lambda arch, lr: arch), tmp_path)
+    tick(exp, app)
+    held = app.memo_store().meta()["held"]
+    assert held == {
+        task_key(train, ("gpt", 1)): [task_key(train, ("gpt", 2))],
+        task_key(train, ("ngpt", 1)): [task_key(train, ("ngpt", 2)), task_key(train, ("ngpt", 3))],
+    }
+    assert _drive(exp, app) == ["gpt@1", "gpt@2", "ngpt@1", "ngpt@2", "ngpt@3"]

@@ -15,6 +15,8 @@ experiment = Experiment(name="my-exp", main=main)
 
 `ctx.map` zips its iterables Executor-style — `train(lr, vocab)` per pair, and mismatched lengths raise — which is why a constant is repeated to length above. A single iterable passes each element as one argument, tuples included.
 
+For a GPU sweep whose cells run the same compiled program (seeds, or hyperparameters the step takes as inputs, like the learning rate in `experiment.training`), pass `lead=`: each group of cells launches one *lead* and holds the rest, unbilled, until the lead has compiled; the next tick launches them, and they load its programs from the shared compilation cache instead of each waiting on a card. `lead=True` makes the whole map one group; a function of a cell's arguments names its group, e.g. `lead=lambda config, label: config.model.model_dump_json()` when cells with one model config share a program. Something has to re-tick once a lead warms up: `run --watch` does, and `mini watch` exits 0 for its caller to `run` again.
+
 The module exposes a top-level `experiment = Experiment(...)`. It carries no compute: the apparatus is injected when it runs, so the same file runs locally or on Modal without edits.
 
 ## Where experiments live

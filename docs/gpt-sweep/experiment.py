@@ -22,6 +22,7 @@ durable results and renders them.
     # one data-prep run, then eighteen training runs fanned out across L40Ss:
     bin/mini run docs/gpt-sweep/experiment.py --app modal --max-containers 18
     bin/mini status gpt-sweep    # no --app needed — the launch backend sticks
+    bin/mini watch gpt-sweep     # returns once a lead has compiled: run again to launch its group
 
 The hardware is bound by role (see ``roles`` below): ``prep`` runs CPU-only, ``train``
 on L40Ss — so ``main`` names labels, not GPUs. Re-run to advance/resume — done cells are memo hits, so a crash heals by re-running
@@ -185,7 +186,12 @@ def publish_curves(results: list[tuple]) -> str:
 def main(ctx: Ctx) -> list[tuple]:
     meta = ctx.run(prepare_data, role="prep")  # CPU prep; suspends until done
     configs, labels = zip(*build_sweep(meta), strict=True)
-    results = ctx.map(train_one, configs, labels, role="train")  # GPU sweep that depends on prep
+    # Cells with one model config differ only in learning rate, which the training step takes as an input, so they
+    # run one compiled program: each such group launches one cell first, and the rest once it has compiled, to load
+    # its program from the shared compilation cache rather than wait for it on a card of their own.
+    results = ctx.map(
+        train_one, configs, labels, role="train", lead=lambda config, label: config.model.model_dump_json()
+    )
     ctx.run(publish_curves, results, role="prep")  # share the curves by name for the report
     return results
 
