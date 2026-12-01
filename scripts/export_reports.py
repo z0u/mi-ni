@@ -90,6 +90,13 @@ def export_one(path: Path, *, thumbs: bool = True) -> Path:
     return out.parent
 
 
+# Reports whose weave ended at a `stop()`, with the first line of its message. A report
+# that reads local results (a memo store under .mini/) stops with "Nothing to report yet"
+# in a fresh checkout, and publishing that page replaces its results on the site; the
+# publish summary repeats these so the note isn't lost in the scroll.
+STOPPED: dict[Path, str] = {}
+
+
 def _weave(script: Path, out: Path) -> str:
     """Weave the literate *script* into the bundle holding *out*, and return the page.
 
@@ -101,6 +108,10 @@ def _weave(script: Path, out: Path) -> str:
     if errors := rendered.woven.errors:
         lines = "\n\n".join(f"cell at line {o.cell.line}:\n{o.error}" for o in errors)
         sys.exit(f"export of {script.relative_to(ROOT)} failed: {len(errors)} cell(s) raised\n{lines}")
+    if rendered.woven.stopped:
+        reason = next((o.value for o in rendered.woven.outputs if o.stopped), "").strip().splitlines()
+        STOPPED[script] = reason[0] if reason else "(no message)"
+        print(f"  note   {script.relative_to(ROOT)} stopped early: {STOPPED[script]}")
     html = set_alternate(rendered.html, type=MD_TYPE, href=MD_LEAF)
     out.write_text(html, "utf-8")
     return html
@@ -179,6 +190,13 @@ def publish_all(paths: list[Path]) -> None:
     profile = active_profile()
     where = f"{target} (profile {profile})" if profile else target
     print(f"\nPublished {len(paths)} report(s) to {where}.")
+    if stopped := [p for p in paths if p in STOPPED]:
+        print(
+            f"⚠ {len(stopped)} of them stopped early, so the site will show the stop message in place of results:\n"
+            + "".join(f"    {p.relative_to(ROOT)}: {STOPPED[p]}\n" for p in stopped)
+            + "  If that isn't meant (a report reading local results that this checkout lacks), run its\n"
+            "  experiment and publish again before committing the lock."
+        )
     if pins:
         update_pins(pins)
         pinned = f"Pinned in {publish_lock()}: " + ", ".join(f"{k} @ {v[:12]}" for k, v in sorted(pins.items()))

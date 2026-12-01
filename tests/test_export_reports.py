@@ -136,3 +136,19 @@ def test_a_literate_script_exports_with_its_markdown_face_and_the_report_styles(
     assert alternates(html)[MD_TYPE] == "index.md"
     assert "x is 1" in (out.parent / "index.md").read_text()
     assert "rebeccapurple" in html
+
+
+def test_an_export_that_stops_early_is_noted_for_the_publish_summary(tmp_path: Path, monkeypatch):
+    """A report reading local results stops in a fresh checkout; publishing that page would replace its results on the site."""
+    monkeypatch.setattr(export_reports, "ROOT", tmp_path)
+    monkeypatch.setattr(export_reports, "STOPPED", {})
+    (tmp_path / "pyproject.toml").write_text("")
+    (script := tmp_path / "docs" / "lit" / "report.py").parent.mkdir(parents=True)
+    script.write_text(
+        '# title: Lit\n\nfrom mini.lit import stop\n\nstop("Nothing to report yet.\\n\\nRun it first.")\n'
+    )
+    (out := tmp_path / ".mini" / "exports" / "lit" / "index.html").parent.mkdir(parents=True)
+
+    export_reports._weave(script, out)
+
+    assert export_reports.STOPPED == {script: "Nothing to report yet."}
