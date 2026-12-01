@@ -116,15 +116,16 @@ def test_a_scanned_dispatch_trains_as_the_one_step_loop_does(architecture):
     xs = rng.integers(1, 27, size=(8, 8, 64)).astype(np.int32)
     ys = rng.integers(1, 27, size=(8, 8, 64)).astype(np.int32)
     keys = jr.split(jr.key(1), 8)
+    lrs = np.linspace(1e-4, 1e-3, 8, dtype=np.float32)
     n = 5
 
     step = make_train_step(optimizer)
     m1, s1, losses1 = model, state, []
     for i in range(n):
-        m1, s1, loss = step(m1, s1, xs[i], ys[i], keys[i])
+        m1, s1, loss = step(m1, s1, xs[i], ys[i], keys[i], lrs[i])
         losses1.append(float(loss))
 
-    m2, _, losses2 = make_scanned_train_step(optimizer, 8)(model, state, xs, ys, keys, jnp.arange(8) < n)
+    m2, _, losses2 = make_scanned_train_step(optimizer, 8)(model, state, xs, ys, keys, lrs, jnp.arange(8) < n)
 
     assert np.asarray(losses2)[:n].tolist() == losses1
     assert np.all(np.asarray(losses2)[n:] == 0)
@@ -132,3 +133,20 @@ def test_a_scanned_dispatch_trains_as_the_one_step_loop_does(architecture):
         jax.tree.leaves(eqx.filter(m1, eqx.is_array)), jax.tree.leaves(eqx.filter(m2, eqx.is_array)), strict=True
     ):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_runs_that_differ_only_in_learning_rate_compile_one_program():
+    """The optimizer's hyperparameters are inputs to the step, so two peak learning rates lower to the same program (and share a compilation cache entry)."""
+    config = make_training_config(dropout=0, architecture="ngpt")
+    model = build_model(config.model, key=jr.key(0))
+    xs = jnp.ones((4, 8, 64), jnp.int32)
+    keys = jr.split(jr.key(1), 4)
+
+    def lowered(peak_lr: float) -> str:
+        optimizer = configure_optimizer(model, config.optimizer, peak_lr)
+        state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
+        steps = make_scanned_train_step(optimizer, 4)
+        lrs = jnp.full(4, peak_lr / 2, jnp.float32)
+        return steps.lower(model, state, xs, xs, keys, lrs, jnp.ones(4, bool)).as_text()
+
+    assert lowered(1e-3) == lowered(3e-3)

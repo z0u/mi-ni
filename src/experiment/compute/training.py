@@ -91,12 +91,15 @@ def train_model(
         checkpoint_every = max(1, config.scheduler.epochs // 50)
 
     schedule = configure_schedule(config.scheduler, config.optimizer.learning_rate, epoch_length)
-    optimizer = configure_optimizer(model, config.optimizer, schedule)
+    optimizer = configure_optimizer(model, config.optimizer, config.optimizer.learning_rate)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
     train_steps = make_scanned_train_step(optimizer, SCAN_STEPS)
     sizes = _dispatch_sizes(epoch_length)
 
     total_steps = config.scheduler.epochs * epoch_length
+    # Each step's learning rate, computed here and handed to the step as an input, so that runs with different
+    # schedules (an LR sweep) share one compiled program. Padded by a dispatch for the last one's idle steps.
+    learning_rates = np.asarray(schedule(jnp.arange(total_steps + SCAN_STEPS)), np.float32)
     tokens_per_epoch = epoch_length * config.data.batch_size * config.model.block_size
     all_metrics: list[TrainingMetrics] = []
     step = 0
@@ -112,7 +115,13 @@ def train_model(
                 step_keys.append(step_key)
             step_keys += [step_keys[-1]] * (SCAN_STEPS - n)
             model, opt_state, losses = train_steps(
-                model, opt_state, xs, ys, jnp.stack(step_keys), np.arange(SCAN_STEPS) < n
+                model,
+                opt_state,
+                xs,
+                ys,
+                jnp.stack(step_keys),
+                learning_rates[step : step + SCAN_STEPS],
+                np.arange(SCAN_STEPS) < n,
             )
             step += n
             emit_progress(step, total_steps, message=f"loss={float(losses[n - 1]):.4f}")
@@ -124,7 +133,7 @@ def train_model(
         ]
         metrics = TrainingMetrics(
             epoch=epoch,
-            learning_rate=float(jnp.asarray(schedule(step))),
+            learning_rate=float(learning_rates[step]),
             val_loss=float(np.mean(val_losses)),
             training_tokens=(epoch + 1) * tokens_per_epoch,
         )

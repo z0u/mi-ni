@@ -44,3 +44,14 @@ def test_raw_losses_cover_every_step_and_constrain_runs_after_each_update():
         assert set(series.lrs) <= set(series.raw_lrs)
         # The filtered curve keeps only new lows, so it never rises.
         assert all(b < a for a, b in zip(series.losses, series.losses[1:], strict=False))
+
+
+def test_an_optimizer_that_injects_its_own_learning_rate_follows_the_search():
+    """`make_optimizer` may return an optimizer that already keeps its learning rate in its state (as `configure_optimizer` does); the search sets that one, so the trial learning rates take effect."""
+    model = eqx.nn.Linear(4, 1, key=jr.key(0))
+    kwargs = dict(start_lr=1e-4, end_lr=1.0, num_zooms=1, steps_per_zoom=8, key=jr.key(1))
+    _, _, plain = lr_finder_search(model, _loss, lambda learning_rate: optax.sgd(learning_rate), _batches(), **kwargs)
+    _, _, injected = lr_finder_search(
+        model, _loss, lambda learning_rate: optax.inject_hyperparams(optax.sgd)(learning_rate), _batches(), **kwargs
+    )
+    assert injected[0].raw_losses == plain[0].raw_losses
