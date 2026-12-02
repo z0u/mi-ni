@@ -667,3 +667,19 @@ def test_a_profile_without_a_modal_environment_warns_once(monkeypatch, caplog):
         ModalApparatus(cast(modal.App, MockModalApp())).clone()
     warnings = [r for r in caplog.records if "modal-environment" in r.getMessage()]
     assert len(warnings) == 1 and "profiles.dev" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"), [({}, 2), ({"scaledown_window": 300}, 300)], ids=["default", "override"]
+)
+def test_idle_containers_scale_down_quickly_unless_overridden(monkeypatch, overrides, expected):
+    """Workers register with a short `scaledown_window`, so idle containers stop within seconds; `.w()` can keep them warm longer."""
+    from mini.modal_apparatus import SCALEDOWN_WINDOW_SECONDS, ModalApparatus
+
+    assert SCALEDOWN_WINDOW_SECONDS == 2
+    monkeypatch.setattr("modal.Volume.from_name", lambda name, **kw: MockModalVolume())
+    monkeypatch.setattr("modal.Secret.from_dict", lambda d: ("secret", d))
+    mock = MockModalApp()
+    app = ModalApparatus(cast(modal.App, mock)).w(image="mock-image", **overrides)
+    app._memo_worker(lambda x: x)
+    assert mock.function_kwargs["scaledown_window"] == expected
