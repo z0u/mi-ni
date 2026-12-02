@@ -36,6 +36,8 @@ You normally don't write any `modal.Image` code. `ModalApparatus` builds the ima
 - It is cached by content hash, so it only rebuilds when deps or source change. The first build can take a few minutes; later runs are near-instant cache hits.
 - It caches Hugging Face downloads across containers. Every remote function mounts a shared `mini-hf-cache` Volume with `HF_HOME` pointing at it, so `from_pretrained`/`hf_hub_download` in a multi-stage pipeline pulls a model once, not once per container. It's a disposable cache (deleting the Volume only costs re-downloads); locally, `~/.cache/huggingface` already persists so nothing changes.
 
+Idle containers stop after 2 s (`scaledown_window`, the minimum Modal accepts; Modal's own default is 60 s), since our runs rarely need a quick second start. A container that finishes one input still picks up the next queued input of the same app. If a function would gain from staying warm, pass `.w(scaledown_window=N)`, in a role or on the apparatus.
+
 To override (extra apt/pip, a custom base), pass `.w(image=my_image)`. See `make_image`/`requirements.py` and `ModalApparatus._ensure_image`. The HF cache mount and `HF_HOME` still apply with a custom image (the env var rides in a Secret, not the image).
 
 ##### Running in restricted environments / cloud sandboxes

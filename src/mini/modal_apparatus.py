@@ -67,6 +67,13 @@ __all__ = ["ModalApparatus", "ModalRecordStore", "ModalMemoStore", "control_dict
 
 STARTUP_TIMEOUT_SECONDS = 120
 
+# How long an idle container stays warm before Modal stops it. Modal's own default
+# is 60 s, billed while idle; our runs rarely need a quick second start, so we use
+# the minimum Modal accepts (2–3600). Queued inputs of the same app still reuse a
+# container that just finished, since it picks the next one up with no idle gap.
+# Override per role or call with `.w(scaledown_window=N)`.
+SCALEDOWN_WINDOW_SECONDS = 2
+
 
 def control_dict_name(name: str) -> str:
     """Name of the control-plane ``modal.Dict`` for experiment *name*.
@@ -530,6 +537,8 @@ class ModalApparatus(Apparatus[ModalVolume]):
         self.modal_fn_kwargs: dict[str, Any] = {
             # Don't let Modal silently retry failures — surface them immediately.
             "retries": 0,
+            # Stop idle containers quickly rather than keep them warm (and billed).
+            "scaledown_window": SCALEDOWN_WINDOW_SECONDS,
         }
         # `max_containers` is deliberately *not* a global default: the detached memo
         # path wants to fan out (unbounded unless `--max-containers`/`.w()` caps it),
